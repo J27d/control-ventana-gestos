@@ -29,7 +29,7 @@ from selector_ventanas import OpcionVentana, SelectorVentanas
 # Índices de los puntos que devuelve el modelo de mediapipe: 0 muñeca,
 # pulgar (1-4), índice (5-8), mayor (9-12), anular (13-16), meñique (17-20).
 MUNECA, PULGAR_ARTICULACION, PULGAR_PUNTA, MAYOR_NUDILLO, MENIQUE_NUDILLO = 0, 3, 4, 9, 17
-INDICE_PUNTA = 8
+INDICE_NUDILLO, INDICE_PUNTA, MAYOR_PUNTA = 5, 8, 12
 
 # (punta, articulación media) de los cuatro dedos largos.
 DEDOS = ((8, 6), (12, 10), (16, 14), (20, 18))
@@ -96,6 +96,22 @@ def dedos_extendidos(puntos):
         puntos[PULGAR_ARTICULACION], puntos[MENIQUE_NUDILLO]
     )
     return (pulgar, *dedos)
+
+
+def dedos_juntos_horizontales(puntos, articulaciones):
+    """Dos dedos cercanos que apuntan hacia el mismo lado de la imagen."""
+    escala = _distancia(articulaciones[MUNECA], articulaciones[MAYOR_NUDILLO])
+    nudillos = _distancia(articulaciones[INDICE_NUDILLO], articulaciones[MAYOR_NUDILLO])
+    separacion = _distancia(articulaciones[INDICE_PUNTA], articulaciones[MAYOR_PUNTA])
+    if escala <= 0 or separacion > max(1.45 * nudillos, 0.35 * escala):
+        return False
+
+    palma_visible = max(_distancia(puntos[MUNECA], puntos[MAYOR_NUDILLO]),
+                        _distancia(puntos[INDICE_NUDILLO], puntos[MENIQUE_NUDILLO]))
+    xi, yi = (b - a for a, b in zip(puntos[INDICE_NUDILLO], puntos[INDICE_PUNTA]))
+    xm, ym = (b - a for a, b in zip(puntos[MAYOR_NUDILLO], puntos[MAYOR_PUNTA]))
+    return (xi * xm > 0 and abs(xi) >= max(1.15 * abs(yi), 0.22 * palma_visible)
+            and abs(xm) >= max(1.15 * abs(ym), 0.22 * palma_visible))
 
 
 def clasificar(puntos, articulaciones=None):
@@ -337,6 +353,7 @@ class ManoDetectada:
     centro: tuple[float, float]
     apertura: float
     punta_indice: Optional[tuple[float, float]] = None
+    dedos_horizontales: bool = False
 
 
 class Deslizamiento:
@@ -881,7 +898,8 @@ def main():
     print("Con el puño cerrado, la otra mano en pinza la agranda o achica.")
     print("Sostén la palma quieta un instante y deslízala para pasar al monitor vecino.")
     print("Mantén OK medio segundo para abrir el selector. Apunta con el índice y confirma con pulgar arriba.")
-    print("Fuera del selector, apunta con el índice. Usa el pulgar para clic o dos dedos de una mano para scroll.")
+    print("Fuera del selector, apunta con el índice y confirma con el pulgar para hacer clic.")
+    print("Para hacer scroll, junta el índice y el medio en horizontal y mueve la mano arriba o abajo.")
     print("Saca la mano del encuadre un instante para volver a los gestos de ventana.")
     print("Mantén el gesto de paz con ambas manos a la vez durante un segundo para pausar o reanudar.")
     print("Ctrl+C para salir.")
@@ -921,9 +939,11 @@ def main():
                                   else [(p.x * ancho, p.y * alto, p.z * ancho) for p in mano])
                 x_palma, y_palma = centro_palma(puntos)
                 indice = mano[INDICE_PUNTA]
+                gesto = clasificar(puntos, articulaciones)
                 manos.append(ManoDetectada(
-                    clasificar(puntos, articulaciones), (x_palma / ancho, y_palma / ancho),
+                    gesto, (x_palma / ancho, y_palma / ancho),
                     apertura_pinza(puntos), (indice.x, indice.y),
+                    dedos_horizontales=gesto == "paz" and dedos_juntos_horizontales(puntos, articulaciones),
                 ))
             gesto = control.actualizar(manos, time.monotonic())
 

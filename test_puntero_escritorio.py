@@ -1,3 +1,5 @@
+import ctypes
+from ctypes import wintypes
 from unittest.mock import Mock, patch
 
 from manos import ControlGestos, ManoDetectada, Monitor
@@ -17,6 +19,7 @@ class EntradaFalsa:
         self.pasos = []
         self.activo = 20
         self.destino = 20
+        self.cursor = (230, 160)
 
     def pantallas(self):
         return [MONITOR, VECINO], MONITOR
@@ -29,6 +32,10 @@ class EntradaFalsa:
 
     def fijar(self, punto):
         return PuntoFijado(punto, self.destino, self.activo)
+
+    def fijar_scroll(self, preferido=None):
+        elegido = self.fijar(preferido if preferido is not None else self.cursor)
+        return elegido if self.puede_desplazar(elegido) else None
 
     def clic(self, fijado):
         self.clics.append(fijado.posicion)
@@ -47,12 +54,12 @@ def sostener_indice(puntero, inicio=0.0, mano=INDICE):
         puntero.actualizar(mano, inicio + cuadro / 10)
 
 
-def dos_dedos(altura=0.50, x=0.50):
-    return ManoDetectada("paz", (x, altura), 0.8)
+def dos_dedos(altura=0.50, x=0.50, *, horizontal=True):
+    return ManoDetectada("paz", (x, altura), 0.8, dedos_horizontales=horizontal)
 
 
 def iniciar_scroll(puntero, inicio=1.0):
-    for intervalo in (0.0, 0.13, 0.27):
+    for intervalo in (0.0, 0.18, 0.38):
         puntero.actualizar(dos_dedos(), inicio + intervalo)
 
 
@@ -92,40 +99,50 @@ def test_perder_la_postura_reinicia_la_confirmacion_y_la_transicion_caduca():
     assert len(entrada.clics) == 1
 
 
-def test_dos_dedos_aceleran_el_scroll_y_se_detienen_al_volver_al_centro():
+def test_dedos_horizontales_inician_scroll_invertido_con_velocidad_variable():
     entrada = EntradaFalsa()
     puntero = PunteroEscritorio(entrada)
-    sostener_indice(puntero)
-    punto, _ = entrada.preview
-    iniciar_scroll(puntero)
+    punto = entrada.cursor
+    puntero.actualizar(dos_dedos(), 1.0)
+    puntero.actualizar(dos_dedos(), 1.34)
+    assert entrada.preview is None
+    puntero.actualizar(dos_dedos(), 1.38)
     assert entrada.preview == (punto, "scroll")
     assert not entrada.pasos
 
     for cuadro in range(1, 11):
-        puntero.actualizar(dos_dedos(0.54), 1.27 + cuadro / 10)
+        puntero.actualizar(dos_dedos(0.54), 1.38 + cuadro / 10)
     lento = sum(pasos for _, pasos in entrada.pasos)
-    assert lento < 0
+    assert lento > 0
     assert len(entrada.pasos) > 1  # Mantener la altura sigue desplazando.
 
     for cuadro in range(1, 11):
-        puntero.actualizar(dos_dedos(0.62), 2.27 + cuadro / 10)
+        puntero.actualizar(dos_dedos(0.62), 2.38 + cuadro / 10)
     rapido = sum(pasos for _, pasos in entrada.pasos) - lento
-    assert rapido < lento
+    assert rapido > lento
     ultimo = len(entrada.pasos)
     for cuadro in range(1, 8):
-        puntero.actualizar(dos_dedos(0.51), 3.27 + cuadro / 10)
+        puntero.actualizar(dos_dedos(0.51), 3.38 + cuadro / 10)
     assert len(entrada.pasos) == ultimo
 
     for cuadro in range(1, 5):
-        puntero.actualizar(dos_dedos(0.40), 3.97 + cuadro / 10)
+        puntero.actualizar(dos_dedos(0.40), 4.08 + cuadro / 10)
     assert len(entrada.pasos) > ultimo
-    assert all(pasos > 0 for _, pasos in entrada.pasos[ultimo:])
+    assert all(pasos < 0 for _, pasos in entrada.pasos[ultimo:])
     assert all(destino == punto for destino, _ in entrada.pasos)
     ultimo = len(entrada.pasos)
-    puntero.actualizar(None, 4.40)
-    puntero.actualizar(None, 4.81)
+    puntero.actualizar(None, 4.51)
+    puntero.actualizar(None, 4.92)
     assert entrada.preview is None
     assert len(entrada.pasos) == ultimo and entrada.clics == []
+
+
+def test_una_mano_con_dedos_verticales_no_inicia_scroll():
+    entrada = EntradaFalsa()
+    puntero = PunteroEscritorio(entrada)
+    for cuadro in range(10):
+        puntero.actualizar(dos_dedos(0.50 + cuadro * 0.025, horizontal=False), cuadro / 10)
+    assert entrada.preview is None and entrada.pasos == []
 
 
 def test_dos_dedos_pueden_fijar_el_punto_visible_sin_el_aro_verde():
@@ -138,7 +155,7 @@ def test_dos_dedos_pueden_fijar_el_punto_visible_sin_el_aro_verde():
     puntero.actualizar(dos_dedos(), 0.70)
     puntero.actualizar(dos_dedos(), 0.90)
     assert entrada.preview == (punto, "apuntando")
-    puntero.actualizar(dos_dedos(), 0.98)
+    puntero.actualizar(dos_dedos(), 1.08)
     assert entrada.preview == (punto, "scroll")
     assert entrada.pasos == []
 
@@ -151,8 +168,8 @@ def test_el_scroll_integra_el_tiempo_y_limita_la_velocidad_maxima():
         sostener_indice(puntero)
         iniciar_scroll(puntero)
         for cuadro in range(1, cuadros + 1):
-            puntero.actualizar(dos_dedos(0.9), 1.27 + cuadro / cuadros)
-        resultados.append(-sum(pasos for _, pasos in entrada.pasos))
+            puntero.actualizar(dos_dedos(0.9), 1.38 + cuadro / cuadros)
+        resultados.append(sum(pasos for _, pasos in entrada.pasos))
     assert all(17 <= pasos <= 18 for pasos in resultados)
 
 
@@ -161,19 +178,19 @@ def test_perder_los_dos_dedos_detiene_la_rueda_y_retomar_conserva_el_centro():
     puntero = PunteroEscritorio(entrada)
     sostener_indice(puntero)
     iniciar_scroll(puntero)
-    puntero.actualizar(dos_dedos(0.64), 1.37)
+    puntero.actualizar(dos_dedos(0.64), 1.48)
     pasos_antes = list(entrada.pasos)
     assert pasos_antes
-    assert puntero.actualizar(INDICE, 1.42)  # El detector perdió momentáneamente el dedo medio.
-    puntero.actualizar(None, 1.46)
-    puntero.actualizar(dos_dedos(0.64), 1.52)
+    assert puntero.actualizar(INDICE, 1.53)  # El detector perdió momentáneamente el dedo medio.
+    puntero.actualizar(None, 1.57)
+    puntero.actualizar(dos_dedos(0.64), 1.63)
     assert entrada.pasos == pasos_antes
-    puntero.actualizar(dos_dedos(0.64), 1.62)
+    puntero.actualizar(dos_dedos(0.64), 1.73)
     assert len(entrada.pasos) > len(pasos_antes)
-    assert all(pasos < 0 for _, pasos in entrada.pasos)
-    puntero.actualizar(None, 1.69)
+    assert all(pasos > 0 for _, pasos in entrada.pasos)
+    puntero.actualizar(None, 1.80)
     ultimo = list(entrada.pasos)
-    puntero.actualizar(dos_dedos(0.64), 1.91)
+    puntero.actualizar(dos_dedos(0.64), 2.02)
     assert entrada.preview is None and entrada.pasos == ultimo
 
 
@@ -191,8 +208,8 @@ def test_puntero_impide_que_una_palma_o_un_puno_durante_el_scroll_muevan_la_vent
 
     for cuadro in range(10):
         control.actualizar([INDICE], cuadro / 10)
-    for t, gesto in ((1.0, dos_dedos()), (1.13, dos_dedos()), (1.27, dos_dedos()),
-                    (1.33, palma), (1.43, palma), (1.51, barrido)):
+    for t, gesto in ((1.0, dos_dedos()), (1.18, dos_dedos()), (1.38, dos_dedos()),
+                    (1.43, palma), (1.5, palma), (1.56, barrido)):
         control.actualizar([gesto], t)
     for cuadro in range(16, 23):
         control.actualizar([puno], cuadro / 10)
@@ -214,16 +231,22 @@ def test_scroll_no_se_inicia_sobre_otra_ventana_y_se_cancela_si_cambia_el_foco()
     entrada = EntradaFalsa()
     puntero = PunteroEscritorio(entrada)
     entrada.destino = 30
-    sostener_indice(puntero)
     iniciar_scroll(puntero)
     assert entrada.preview is None
 
     entrada.destino = 20
-    sostener_indice(puntero, 2.0)
+    for cuadro in range(14, 21):
+        puntero.actualizar(dos_dedos(), cuadro / 10)
+    assert entrada.preview is None
+    puntero.actualizar(None, 2.1)
     iniciar_scroll(puntero, 3.0)
     assert entrada.preview[1] == "scroll"
     entrada.activo = 30
-    puntero.actualizar(dos_dedos(), 3.35)
+    puntero.actualizar(dos_dedos(), 3.45)
+    assert entrada.preview is None and entrada.pasos == []
+    entrada.destino = 30
+    for cuadro in range(35, 43):
+        puntero.actualizar(dos_dedos(0.65), cuadro / 10)
     assert entrada.preview is None and entrada.pasos == []
 
 
@@ -231,13 +254,11 @@ def test_una_mano_desplaza_y_dos_manos_detienen_la_rueda_antes_de_pausar():
     entrada = EntradaFalsa()
     puntero = PunteroEscritorio(entrada)
     control = ControlGestos(Mock(agarrando=False), lambda _: None, puntero=puntero)
-    for cuadro in range(10):
-        control.actualizar([INDICE], cuadro / 10)
-    for instante, altura in ((1.0, 0.5), (1.13, 0.5), (1.27, 0.5), (1.4, 0.62)):
+    for instante, altura in ((1.0, 0.5), (1.18, 0.5), (1.38, 0.5), (1.49, 0.62)):
         control.actualizar([dos_dedos(altura)], instante)
     assert control.activo and entrada.pasos
     ultimo = list(entrada.pasos)
-    doble_paz = [dos_dedos(0.62), dos_dedos(x=0.7)]
+    doble_paz = [dos_dedos(0.62, horizontal=False), dos_dedos(x=0.7, horizontal=False)]
     control.actualizar(doble_paz, 1.5)
     assert control.activo and entrada.pasos == ultimo and entrada.preview is None
     for cuadro in range(16, 27):
@@ -252,6 +273,57 @@ def test_una_mano_desplaza_y_dos_manos_detienen_la_rueda_antes_de_pausar():
     for cuadro in range(41, 46):
         control.actualizar([dos_dedos(0.62)], cuadro / 10)
     assert entrada.pasos == ultimo
+
+
+def test_entrada_windows_da_prioridad_al_panel_apuntado_y_luego_al_cursor():
+    usuario = Mock()
+    usuario.GetForegroundWindow.return_value = 20
+    entrada = EntradaWindows(usuario, lambda: [])
+
+    def leer_cursor(punto):
+        posicion = ctypes.cast(punto, ctypes.POINTER(wintypes.POINT)).contents
+        posicion.x, posicion.y = -100, 170
+        return True
+
+    usuario.GetCursorPos.side_effect = leer_cursor
+    cursor = PuntoFijado((-100, 170), 20, 20)
+    apuntado = PuntoFijado((-40, 210), 20, 20)
+    with patch.object(entrada, "puede_desplazar", side_effect=lambda punto: punto in (cursor, apuntado)):
+        assert entrada.fijar_scroll(apuntado.posicion) == apuntado
+        usuario.GetCursorPos.assert_not_called()
+        assert entrada.fijar_scroll((400, 300)) == cursor
+        usuario.GetClientRect.assert_not_called()
+
+
+def test_entrada_windows_usa_el_centro_del_contenido_y_valida_que_sea_del_foco():
+    usuario = Mock()
+    usuario.GetForegroundWindow.return_value = 20
+    entrada = EntradaWindows(usuario, lambda: [])
+
+    def cursor_fuera(referencia):
+        punto = ctypes.cast(referencia, ctypes.POINTER(wintypes.POINT)).contents
+        punto.x, punto.y = 360, 220
+        return True
+
+    def area_cliente(_, referencia):
+        rect = ctypes.cast(referencia, ctypes.POINTER(wintypes.RECT)).contents
+        rect.right, rect.bottom = 400, 180
+        return True
+
+    def pantalla(_, referencia):
+        punto = ctypes.cast(referencia, ctypes.POINTER(wintypes.POINT)).contents
+        punto.x -= 1200
+        punto.y += 300
+        return True
+
+    usuario.GetCursorPos.side_effect = cursor_fuera
+    usuario.GetClientRect.side_effect = area_cliente
+    usuario.ClientToScreen.side_effect = pantalla
+    centro = PuntoFijado((-1000, 390), 20, 20)
+    with patch.object(entrada, "puede_desplazar", side_effect=lambda punto: punto == centro):
+        assert entrada.fijar_scroll() == centro
+    with patch.object(entrada, "puede_desplazar", return_value=False):
+        assert entrada.fijar_scroll() is None
 
 def test_apuntar_al_borde_cruza_al_vecino_y_exige_recentrar_el_indice():
     entrada = EntradaFalsa()

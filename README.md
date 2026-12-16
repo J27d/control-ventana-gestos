@@ -24,7 +24,7 @@ junto a `manos.py`. Se cierra con `Ctrl+C`.
 | --- | --- |
 | `puno` | ningún dedo extendido; además agarra la ventana |
 | `palma` | los cuatro dedos largos extendidos. Úsala para cambiar de monitor |
-| `paz` | índice y medio extendidos, anular y meñique doblados. Una mano desplaza con el puntero dentro de la ventana activa. Ambas manos durante un segundo pausan o reanudan |
+| `paz` | índice y medio extendidos, anular y meñique doblados. Con una mano y los dedos juntos en horizontal desplaza la ventana activa. Con ambas manos durante un segundo pausa o reanuda |
 | `pulgar arriba` | solo el pulgar extendido, apuntando hacia arriba. Confirma la ventana elegida |
 | `ok` | pulgar e índice tocándose, índice doblado, los otros tres arriba. Sostenlo medio segundo para abrir o cerrar el selector |
 | `señalar` | índice extendido, medio, anular y meñique doblados. Mueve el cursor del selector o del escritorio |
@@ -55,7 +55,7 @@ Si Windows impide el cambio, la opción queda visible y puedes pulsar
 **Activar**. Una vez enfocada, la ventana queda disponible para el puño y
 para el traslado entre pantallas.
 
-## Apuntar, hacer clic y desplazarse
+## Apuntar y hacer clic
 
 1. Fuera del selector, muestra una sola mano con el **índice extendido**
    durante medio segundo. El puntero flotante aparece en el monitor de la
@@ -65,18 +65,27 @@ para el traslado entre pantallas.
    hace un solo clic en la posición fijada. Para otro clic, vuelve a apuntar.
    El pulgar arriba del selector activa la ventana elegida. El clic de
    escritorio requiere una nueva posición fijada.
-3. Para desplazarte, apunta dentro del contenido de la ventana activa.
-   Extiende **índice y medio con una sola mano** y mantenlos quietos hasta que
-   aparezca el aro naranja. Esa altura se toma como centro. Mueve la mano
-   arriba o abajo para desplazar. Cuanto más te alejes del centro, mayor será
-   la velocidad, incluso si dejas la mano quieta a esa altura. Vuelve al
-   centro o baja los dedos para detenerte. Si la cámara pierde la postura un
-   instante, puedes retomarla desde el mismo centro.
-
 Para pasar a un monitor vecino, mantén el puntero un instante sobre el tramo
 de borde compartido y lleva el índice hacia el centro al entrar en la nueva
 pantalla. Para volver al selector, al puño o a la palma que traslada ventanas,
 saca la mano del encuadre un instante.
+
+## Desplazarse en la ventana activa
+
+Fuera del selector y con la ventana suelta, junta el **índice y el medio**
+de una mano y oriéntalos hacia un lado, en horizontal. Mantén la postura
+unos 350 ms. El aro naranja aparece en la posición del ratón si está dentro
+del contenido de la ventana activa. Si está fuera, aparece en el centro del
+contenido cuando ese punto está visible. También puedes apuntar primero con
+el índice si quieres desplazar un panel concreto de esa ventana.
+
+La altura de la mano cuando aparece el aro se toma como centro. Mantén los
+dedos en horizontal y baja la mano para subir en la página, o súbela para
+bajar, como al arrastrar el contenido en una pantalla táctil. Cuanto más te
+alejes del centro, mayor será la velocidad. Vuelve al centro o dobla los dedos
+para detenerte. Si aparece una segunda mano, el scroll se detiene de inmediato.
+Si la cámara pierde la postura brevemente, puedes retomarla desde el mismo
+centro.
 
 ## Pasar la ventana a otro monitor
 

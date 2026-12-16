@@ -13,7 +13,7 @@ from manos import (
     ANIMACION, PINZA_ABIERTA, PINZA_CERRADA, ZOOM_MAXIMO, ZOOM_MINIMO,
     SW_MAXIMIZE, SW_RESTORE, Agarre, ControlGestos, Deslizamiento, ManoDetectada,
     Monitor, Ventana, _activar_ventana, _area_trabajo_de_ventana, _limitar_posicion, apertura_pinza,
-    centro_palma, clasificar, dedos_extendidos, factor_zoom, monitor_vecino,
+    centro_palma, clasificar, dedos_extendidos, dedos_juntos_horizontales, factor_zoom, monitor_vecino,
     posicion_ventana, rect_en_monitor,
     trasladar_ventana_en_primer_plano,
 )
@@ -78,6 +78,25 @@ def test_palma_necesita_al_menos_cuatro_dedos():
 def test_paz_es_indice_y_mayor_solos():
     assert clasificar(mano(indice=True, mayor=True)) == "paz"
     assert clasificar(mano(pulgar=True, indice=True, mayor=True)) == "paz"
+
+
+def test_postura_de_scroll_acepta_dedos_juntos_hacia_cualquiera_de_los_dos_lados():
+    dedos = mano(indice=True, mayor=True)
+    for sentido in (-1, 1):
+        imagen = [(sentido * y, -sentido * x) for x, y in dedos]
+        articulaciones = [(x, y, 0.0) for x, y in dedos]
+        assert clasificar(imagen, articulaciones) == "paz"
+        assert dedos_juntos_horizontales(imagen, articulaciones)
+
+
+def test_postura_de_scroll_descarta_dedos_verticales_o_separados_en_profundidad():
+    dedos = mano(indice=True, mayor=True)
+    assert not dedos_juntos_horizontales(dedos, dedos)
+    imagen = [(y, -x) for x, y in dedos]
+    articulaciones = [(x, y, 0.0) for x, y in dedos]
+    x, y, _ = articulaciones[8]
+    articulaciones[8] = (x, y, 0.16)
+    assert not dedos_juntos_horizontales(imagen, articulaciones)
 
 
 def test_pulgar_arriba_es_el_pulgar_solo_apuntando_arriba():

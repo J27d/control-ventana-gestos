@@ -38,7 +38,7 @@ class PunteroEscritorio:
     TIEMPO_TRANSICION = 0.90
     TIEMPO_SOLTAR = 0.35
     TIEMPO_BORDE = 0.55
-    TIEMPO_SCROLL = 0.25
+    TIEMPO_SCROLL = 0.35
     MARGEN_PERDIDA_SCROLL = 0.23
     ZONA_MUERTA_SCROLL = 0.02  # fracción del ancho de la cámara
     RECORRIDO_SCROLL_MAXIMO = 0.15
@@ -62,11 +62,12 @@ class PunteroEscritorio:
         self._desde_ancla = None
         self._fijado = None
         self._desde_pulgar = None
+        self._scroll_bloqueado = False
         self._reiniciar_scroll()
 
     @property
     def capturado(self):
-        return self._monitor is not None
+        return self._monitor is not None or self._desde_scroll is not None
 
     def cancelar(self):
         self.interrumpir()
@@ -98,11 +99,16 @@ class PunteroEscritorio:
     def actualizar(self, mano, ahora, *, varias_manos=False):
         """Devuelve si el puntero está usando el cuadro para sus gestos."""
         if varias_manos:
+            capturado = self.capturado
             self._desde_neutro = None
+            self._scroll_bloqueado = True
             self.interrumpir()
-            return self._monitor is not None
+            return capturado
 
         gesto = mano.gesto if mano is not None else None
+        gesto_scroll = gesto == "paz" and mano.dedos_horizontales
+        if not gesto_scroll:
+            self._scroll_bloqueado = False
         if self.capturado and gesto is None:
             if self._desde_neutro is None:
                 self._desde_neutro = ahora
@@ -112,10 +118,11 @@ class PunteroEscritorio:
         else:
             self._desde_neutro = None
 
-        if self._centro_scroll is not None and (gesto != "paz" or self._instante_rueda is None):
+        if self._centro_scroll is not None and (not gesto_scroll or self._instante_rueda is None):
             if ahora - self._ultimo_scroll > self.MARGEN_PERDIDA_SCROLL:
+                self._scroll_bloqueado = gesto_scroll
                 self.interrumpir()
-            elif gesto != "paz":
+            elif not gesto_scroll:
                 # Sin postura no se emite rueda. Si reaparece, se retoma con
                 # el mismo centro, sin recuperar pasos del intervalo perdido.
                 self._instante_rueda = None
@@ -132,20 +139,18 @@ class PunteroEscritorio:
             return True
 
         self._desde_indice = None
-        if self._monitor is None:
-            return False
-
         cerca_del_indice = (self._ultimo_indice is not None
                             and ahora - self._ultimo_indice <= self.TIEMPO_TRANSICION)
-        if gesto == "paz" and (self._desde_scroll is not None or cerca_del_indice):
+        if gesto_scroll:
             self._desde_pulgar = None
-            if self._fijado is None and self._punto_visible is not None and self._recentrar_eje is None:
-                self._fijado = self._entrada.fijar(self._punto_visible)
-            if self._fijado is not None:
-                self._desplazar(mano.centro[1], ahora)
+            if not self._scroll_bloqueado:
+                preferido = self._punto_visible if cerca_del_indice and self._recentrar_eje is None else None
+                self._desplazar(mano.centro[1], ahora, preferido)
             return True
         if self._desde_scroll is not None:
             self._reiniciar_scroll()
+        if self._monitor is None:
+            return False
         if gesto == "pulgar arriba" and self._fijado is not None and (
             self._desde_pulgar is not None or cerca_del_indice
         ):
@@ -219,12 +224,15 @@ class PunteroEscritorio:
         self._punto_visible = punto
         self._entrada.mostrar(punto, modo)
 
-    def _desplazar(self, altura, ahora):
+    def _desplazar(self, altura, ahora, preferido):
         if self._desde_scroll is None:
             self._desde_scroll = ahora
         if ahora - self._desde_scroll < self.TIEMPO_SCROLL:
             return
-        if not self._entrada.puede_desplazar(self._fijado):
+        if self._centro_scroll is None:
+            self._fijado = self._entrada.fijar_scroll(preferido)
+        if self._fijado is None or not self._entrada.puede_desplazar(self._fijado):
+            self._scroll_bloqueado = True
             self.interrumpir()
             return
 
@@ -244,7 +252,8 @@ class PunteroEscritorio:
             return
         alcance = self.RECORRIDO_SCROLL_MAXIMO - self.ZONA_MUERTA_SCROLL
         proporcion = min(1.0, exceso / alcance)
-        velocidad = math.copysign(self.PASOS_MAXIMOS_POR_SEGUNDO * proporcion, -distancia)
+        # Y crece hacia abajo en cámara; una rueda positiva sube en Windows.
+        velocidad = math.copysign(self.PASOS_MAXIMOS_POR_SEGUNDO * proporcion, distancia)
         intervalo = min(ahora - anterior, self.INTERVALO_SCROLL_MAXIMO)
         if velocidad * self._pasos_pendientes < 0:
             self._pasos_pendientes = 0.0
@@ -253,6 +262,7 @@ class PunteroEscritorio:
         if pasos:
             self._pasos_pendientes -= pasos
             if not self._entrada.rueda(self._fijado, pasos):
+                self._scroll_bloqueado = True
                 self.interrumpir()
 
 
@@ -289,6 +299,8 @@ class EntradaWindows:
         usuario.WindowFromPoint.restype = wintypes.HWND
         usuario.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         usuario.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        usuario.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        usuario.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         usuario.GetAsyncKeyState.argtypes = [ctypes.c_int]
         usuario.GetAsyncKeyState.restype = ctypes.c_short
         usuario.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_Input), ctypes.c_int]
@@ -304,6 +316,32 @@ class EntradaWindows:
     def fijar(self, punto):
         destino = self._ventana_en(punto)
         return PuntoFijado(punto, destino, self._u.GetForegroundWindow()) if destino else None
+
+    def fijar_scroll(self, preferido=None):
+        """Elige un punto visible dentro del área de contenido de la ventana activa."""
+        foco = self._u.GetForegroundWindow()
+        if not foco:
+            return None
+        if preferido is not None:
+            elegido = PuntoFijado(preferido, foco, foco)
+            if self.puede_desplazar(elegido):
+                return elegido
+
+        cursor = wintypes.POINT()
+        if self._u.GetCursorPos(ctypes.byref(cursor)):
+            elegido = PuntoFijado((cursor.x, cursor.y), foco, foco)
+            if self.puede_desplazar(elegido):
+                return elegido
+
+        cliente = wintypes.RECT()
+        if (not self._u.GetClientRect(foco, ctypes.byref(cliente))
+                or cliente.right <= cliente.left or cliente.bottom <= cliente.top):
+            return None
+        centro = wintypes.POINT((cliente.left + cliente.right) // 2, (cliente.top + cliente.bottom) // 2)
+        if not self._u.ClientToScreen(foco, ctypes.byref(centro)):
+            return None
+        elegido = PuntoFijado((centro.x, centro.y), foco, foco)
+        return elegido if self.puede_desplazar(elegido) else None
 
     def clic(self, fijado):
         if self.fijar(fijado.posicion) != fijado or self._teclas_pulsadas():
