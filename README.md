@@ -23,17 +23,16 @@ junto a `manos.py`. Se cierra con `Ctrl+C`.
 | Etiqueta | Regla |
 | --- | --- |
 | `puno` | ningún dedo extendido; además agarra la ventana |
-| `palma` | 4 o 5 dedos extendidos. Úsala para cambiar de monitor |
-| `paz` | índice y mayor extendidos, anular y meñique doblados. Hazlo con ambas manos a la vez durante un segundo para pausar o reanudar |
+| `palma` | los cuatro dedos largos extendidos. Úsala para cambiar de monitor |
+| `paz` | índice y medio extendidos, anular y meñique doblados. Una mano desplaza con el puntero dentro de la ventana activa. Ambas manos durante un segundo pausan o reanudan |
 | `pulgar arriba` | solo el pulgar extendido, apuntando hacia arriba. Confirma la ventana elegida |
 | `ok` | pulgar e índice tocándose, índice doblado, los otros tres arriba. Sostenlo medio segundo para abrir o cerrar el selector |
-| `señalar` | índice extendido, medio, anular y meñique doblados. Mueve el cursor en el selector |
+| `señalar` | índice extendido, medio, anular y meñique doblados. Mueve el cursor del selector o del escritorio |
 | `desconocido` | cualquier otra postura |
 
-Un dedo está extendido cuando su punta queda más lejos de la muñeca que su
-articulación media. El pulgar se mide contra el nudillo del meñique. Todo se
-mide en píxeles: las coordenadas normalizadas de mediapipe deforman las
-distancias en cuadros que no son cuadrados.
+El estado de los dedos se calcula con los ángulos y las distancias entre sus
+articulaciones 3D. El puntero y el arrastre usan la proyección de la mano en
+la imagen de la cámara.
 
 ## Elegir otra ventana
 
@@ -55,6 +54,29 @@ Al confirmar, el selector se cierra cuando Windows da el foco a la ventana.
 Si Windows impide el cambio, la opción queda visible y puedes pulsar
 **Activar**. Una vez enfocada, la ventana queda disponible para el puño y
 para el traslado entre pantallas.
+
+## Apuntar, hacer clic y desplazarse
+
+1. Fuera del selector, muestra una sola mano con el **índice extendido**
+   durante medio segundo. El puntero flotante aparece en el monitor de la
+   ventana activa. Mueve el índice para apuntar y espera el **aro verde**,
+   que indica que la posición quedó fijada.
+2. Para hacer clic, cambia a **pulgar arriba** y mantenlo unos 300 ms. Se
+   hace un solo clic en la posición fijada. Para otro clic, vuelve a apuntar.
+   El pulgar arriba del selector activa la ventana elegida. El clic de
+   escritorio requiere una nueva posición fijada.
+3. Para desplazarte, apunta dentro del contenido de la ventana activa.
+   Extiende **índice y medio con una sola mano** y mantenlos quietos hasta que
+   aparezca el aro naranja. Esa altura se toma como centro. Mueve la mano
+   arriba o abajo para desplazar. Cuanto más te alejes del centro, mayor será
+   la velocidad, incluso si dejas la mano quieta a esa altura. Vuelve al
+   centro o baja los dedos para detenerte. Si la cámara pierde la postura un
+   instante, puedes retomarla desde el mismo centro.
+
+Para pasar a un monitor vecino, mantén el puntero un instante sobre el tramo
+de borde compartido y lleva el índice hacia el centro al entrar en la nueva
+pantalla. Para volver al selector, al puño o a la palma que traslada ventanas,
+saca la mano del encuadre un instante.
 
 ## Pasar la ventana a otro monitor
 
@@ -129,11 +151,11 @@ vez que se estabiliza la mano.
 ## Tests
 
     .venv/Scripts/python -m pip install pytest
-    .venv/Scripts/python -m pytest -q test_manos.py
+    .venv/Scripts/python -m pytest -q
 
-Los tests cubren el clasificador, la pausa, el deslizamiento y el selector
-con manos sintéticas. También prueban el agarre, el traslado y la
-confirmación del foco con ventanas simuladas.
+Los tests cubren el clasificador, la pausa, el deslizamiento, el selector y el
+puntero con manos sintéticas. También prueban el agarre, el traslado, la
+confirmación del foco y los eventos de ratón con ventanas simuladas.
 
 ## Lo que esto no hace
 

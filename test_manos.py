@@ -110,6 +110,26 @@ def test_senalar_es_indice_extendido_con_o_sin_pulgar():
     assert clasificar(mano(indice=True, menique=True)) == "desconocido"
 
 
+def test_indice_visto_de_frente_no_se_convierte_en_puno_ni_en_palma():
+    # La punta se dirige hacia la cámara: en imagen parecería un puño o,
+    # por la proyección de los demás dedos, una palma.
+    geometria = [(x, 0.0, y) for x, y in mano(indice=True)]
+    assert clasificar(mano(), geometria) == "señalar"
+    assert clasificar(mano(indice=True, mayor=True, anular=True, menique=True), geometria) == "señalar"
+
+
+def test_palma_exige_los_cuatro_dedos_largos_rectos():
+    assert clasificar(mano(pulgar=True, indice=True, mayor=True, anular=True)) != "palma"
+    assert clasificar(mano(indice=True, mayor=True, anular=True, menique=True)) == "palma"
+
+
+def test_dos_dedos_en_profundidad_se_distinguen_del_puno_y_de_la_palma():
+    puntos = mano(indice=True, mayor=True)
+    assert clasificar(mano(), [(x, 0.0, y) for x, y in puntos]) == "paz"
+    assert clasificar(mano(indice=True, mayor=True, anular=True, menique=True),
+                      [(x, 0.0, y) for x, y in puntos]) == "paz"
+
+
 def test_un_puno_a_medias_no_es_puno():
     """Con los dedos a medio cerrar las puntas ya quedan cerca de la muñeca,
     pero no lo bastante como para darlo por un puño."""

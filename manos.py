@@ -23,6 +23,7 @@ from pathlib import Path
 from statistics import median
 from typing import Optional
 
+from puntero_escritorio import EntradaWindows, PunteroEscritorio
 from selector_ventanas import OpcionVentana, SelectorVentanas
 
 # Índices de los puntos que devuelve el modelo de mediapipe: 0 muñeca,
@@ -30,9 +31,7 @@ from selector_ventanas import OpcionVentana, SelectorVentanas
 MUNECA, PULGAR_ARTICULACION, PULGAR_PUNTA, MAYOR_NUDILLO, MENIQUE_NUDILLO = 0, 3, 4, 9, 17
 INDICE_PUNTA = 8
 
-# (punta, articulación) por dedo: un dedo está extendido cuando su punta queda
-# más lejos de la muñeca que su articulación media. Así la rotación de la mano
-# y la distancia a la cámara se cancelan solas.
+# (punta, articulación media) de los cuatro dedos largos.
 DEDOS = ((8, 6), (12, 10), (16, 14), (20, 18))
 NUDILLOS = (MUNECA, 5, 9, 13, 17)
 
@@ -74,28 +73,37 @@ SW_RESTORE = 9
 
 
 def _distancia(a, b):
-    return math.hypot(a[0] - b[0], a[1] - b[1])
+    return math.dist(a, b)
+
+
+def _dedo_recto(puntos, base):
+    nudillo, media, distal, punta = puntos[base:base + 4]
+    eje = tuple(b - a for a, b in zip(nudillo, media))
+    tramo = tuple(b - a for a, b in zip(media, punta))
+    norma = math.hypot(*eje) * math.hypot(*tramo)
+    cadena = _distancia(nudillo, media) + _distancia(media, distal) + _distancia(distal, punta)
+    return (norma > 0 and sum(a * b for a, b in zip(eje, tramo)) >= 0.45 * norma
+            and _distancia(nudillo, punta) >= 0.80 * cadena)
 
 
 def dedos_extendidos(puntos):
-    """(pulgar, índice, mayor, anular, meñique) extendidos, de 21 puntos (x, y)."""
-    muneca = puntos[MUNECA]
-    dedos = tuple(
-        _distancia(puntos[punta], muneca) > _distancia(puntos[articulacion], muneca)
-        for punta, articulacion in DEDOS
-    )
-    # El pulgar bisagra de costado, fuera del plano de la palma: está afuera
-    # cuando su punta se aleja del nudillo del meñique.
-    pulgar = _distancia(puntos[PULGAR_PUNTA], puntos[MENIQUE_NUDILLO]) > _distancia(
+    """Evalúa la flexión de cada dedo en los puntos 2D o 3D recibidos."""
+    dedos = tuple(_dedo_recto(puntos, punta - 3) for punta, _ in DEDOS)
+    # El pulgar también puede abrirse de lado, con una flexión en su base.
+    pulgar = _distancia(
+        puntos[PULGAR_PUNTA], puntos[MENIQUE_NUDILLO]
+    ) > _distancia(
         puntos[PULGAR_ARTICULACION], puntos[MENIQUE_NUDILLO]
     )
     return (pulgar, *dedos)
 
 
-def clasificar(puntos):
+def clasificar(puntos, articulaciones=None):
     """Clasifica la postura de una mano a partir de sus puntos."""
-    pulgar, indice, mayor, anular, menique = dedos_extendidos(puntos)
-    escala = _distancia(puntos[MUNECA], puntos[MAYOR_NUDILLO]) or 1e-6
+    mano = articulaciones if articulaciones is not None else puntos
+    pulgar, indice, mayor, anular, menique = dedos_extendidos(mano)
+    escala = _distancia(mano[MUNECA], mano[MAYOR_NUDILLO]) or 1e-6
+    separacion_pinza = _distancia(mano[PULGAR_PUNTA], mano[INDICE_PUNTA]) / escala
 
     # El OK primero: su círculo de pulgar e índice también cumple la regla de palma.
     # El índice tiene que estar doblado; en una palma abierta el pulgar puede
@@ -105,10 +113,10 @@ def clasificar(puntos):
         and mayor
         and anular
         and menique
-        and _distancia(puntos[PULGAR_PUNTA], puntos[INDICE_PUNTA]) < 0.5 * escala
+        and separacion_pinza < 0.5
     ):
         return "ok"
-    if sum((pulgar, indice, mayor, anular, menique)) >= 4:
+    if indice and mayor and anular and menique:
         return "palma"
     if pulgar and not (indice or mayor or anular or menique):
         # Arriba quiere decir que la punta queda por encima de la articulación
@@ -118,7 +126,7 @@ def clasificar(puntos):
         return "paz"
     if indice and not (mayor or anular or menique):
         return "señalar"
-    if not (pulgar or indice or mayor or anular or menique) and _bien_doblado(puntos):
+    if not (pulgar or indice or mayor or anular or menique) and _bien_doblado(mano):
         return "puno"
     return "desconocido"
 
@@ -416,18 +424,19 @@ class GestoSostenido:
 
 
 class ControlGestos:
-    """Coordina el arrastre, el traslado, el selector y la pausa."""
+    """Coordina el arrastre, el traslado, el selector, el puntero y la pausa."""
 
     TIEMPO_PAZ = 1.0
     TIEMPO_OK = 0.5
     TIEMPO_PULGAR = 0.18
     CORTE_DE_CUADROS = 0.30
 
-    def __init__(self, agarre, trasladar, selector=None):
+    def __init__(self, agarre, trasladar, selector=None, puntero=None):
         self.activo = True
         self._agarre = agarre
         self._trasladar = trasladar
         self._selector = selector
+        self._puntero = puntero
         self._deslizamiento = Deslizamiento()
         self._paz = GestoSostenido(self.TIEMPO_PAZ)
         self._ok = GestoSostenido(self.TIEMPO_OK)
@@ -442,6 +451,8 @@ class ControlGestos:
             self._deslizamiento.actualizar(None, ahora)
             if self._selector is not None and self._selector.abierto:
                 self._selector.apuntar(None, ahora)
+            if self._puntero is not None:
+                self._puntero.interrumpir()
         self._ultimo_cuadro = ahora
 
         manos_en_paz = sum(mano.gesto == "paz" for mano in manos)
@@ -450,6 +461,8 @@ class ControlGestos:
             self._agarre.soltar()
             if self._selector is not None:
                 self._selector.cerrar()
+            if self._puntero is not None:
+                self._puntero.cancelar()
             self._ok.actualizar(False, ahora)
             self._pulgar.actualizar(False, ahora)
             self._deslizamiento.actualizar(None, ahora)
@@ -463,10 +476,20 @@ class ControlGestos:
             self._deslizamiento.actualizar(None, ahora)
             return "paz" if manos_en_paz else None
         if self._selector is not None and self._actualizar_selector(manos, ahora):
+            if self._puntero is not None:
+                self._puntero.cancelar()
             self._deslizamiento.actualizar(None, ahora)
             return gesto
 
         estaba_agarrando = self._agarre.agarrando
+        if self._puntero is not None:
+            if estaba_agarrando:
+                self._puntero.cancelar()
+            elif self._puntero.actualizar(principal, ahora, varias_manos=len(manos) > 1):
+                self._agarre.actualizar(None, None)
+                self._deslizamiento.actualizar(None, ahora)
+                return gesto
+
         pinza = next((mano.apertura for mano in manos if mano is not puno), None) if puno else None
         self._agarre.actualizar(gesto, principal.centro if principal else None, pinza)
 
@@ -480,7 +503,8 @@ class ControlGestos:
     def _actualizar_selector(self, manos, ahora):
         mano = manos[0] if len(manos) == 1 else None
         gesto = mano.gesto if mano is not None else None
-        if self._ok.actualizar(gesto == "ok" and not self._agarre.agarrando, ahora):
+        puede_alternar = self._selector.abierto or self._puntero is None or not self._puntero.capturado
+        if self._ok.actualizar(gesto == "ok" and not self._agarre.agarrando and puede_alternar, ahora):
             self._selector.alternar()
             return True
 
@@ -857,16 +881,20 @@ def main():
     print("Con el puño cerrado, la otra mano en pinza la agranda o achica.")
     print("Sostén la palma quieta un instante y deslízala para pasar al monitor vecino.")
     print("Mantén OK medio segundo para abrir el selector. Apunta con el índice y confirma con pulgar arriba.")
+    print("Fuera del selector, apunta con el índice. Usa el pulgar para clic o dos dedos de una mano para scroll.")
+    print("Saca la mano del encuadre un instante para volver a los gestos de ventana.")
     print("Mantén el gesto de paz con ambas manos a la vez durante un segundo para pausar o reanudar.")
     print("Ctrl+C para salir.")
     agarre = Agarre(_area_trabajo_de_ventana, TAMANIO_CHICO, ventana_en_primer_plano)
     selector = SelectorVentanas(_listar_ventanas, _usuario().GetForegroundWindow,
                                  _activar_ventana, _posicionar_selector)
-    control = ControlGestos(agarre, trasladar_ventana_en_primer_plano, selector)
+    entrada = EntradaWindows(_usuario(), _monitores)
+    control = ControlGestos(agarre, trasladar_ventana_en_primer_plano, selector, PunteroEscritorio(entrada))
     estado_anterior = None
     try:
         while True:
             selector.procesar_eventos()
+            entrada.procesar_eventos()
             leido, cuadro = camara.read()
             if not leido:
                 control.actualizar((), time.monotonic())
@@ -886,12 +914,17 @@ def main():
             # el ancho y la y por el alto, así que en un cuadro 4:3 las
             # distancias horizontales quedan encogidas un 25%.
             manos = []
-            for mano in resultado.hand_landmarks:
+            mundo = resultado.hand_world_landmarks
+            for i, mano in enumerate(resultado.hand_landmarks):
                 puntos = [(p.x * ancho, p.y * alto) for p in mano]
+                articulaciones = ([(p.x, p.y, p.z) for p in mundo[i]] if i < len(mundo) and mundo[i]
+                                  else [(p.x * ancho, p.y * alto, p.z * ancho) for p in mano])
                 x_palma, y_palma = centro_palma(puntos)
                 indice = mano[INDICE_PUNTA]
-                manos.append(ManoDetectada(clasificar(puntos), (x_palma / ancho, y_palma / ancho),
-                                           apertura_pinza(puntos), (indice.x, indice.y)))
+                manos.append(ManoDetectada(
+                    clasificar(puntos, articulaciones), (x_palma / ancho, y_palma / ancho),
+                    apertura_pinza(puntos), (indice.x, indice.y),
+                ))
             gesto = control.actualizar(manos, time.monotonic())
 
             estado = (control.activo, gesto, agarre.agarrando)
@@ -907,6 +940,7 @@ def main():
         camara.release()
         detector.close()
         selector.destruir()
+        entrada.destruir()
 
 
 if __name__ == "__main__":
