@@ -5,13 +5,19 @@ Las reglas y el estado del agarre son puros: se fijan aquí con manos sintética
 y con una ventana falsa que anota lo que le hacen.
 """
 
+from unittest.mock import Mock, patch
+
 from pytest import approx
 
 from manos import (
-    ANIMACION, PINZA_ABIERTA, PINZA_CERRADA, ZONA_MUERTA, ZOOM_MAXIMO, ZOOM_MINIMO,
-    Agarre, apertura_pinza, centro_palma, clasificar, dedos_extendidos, factor_zoom,
-    posicion_ventana,
+    ANIMACION, PINZA_ABIERTA, PINZA_CERRADA, ZOOM_MAXIMO, ZOOM_MINIMO,
+    SW_MAXIMIZE, SW_RESTORE, Agarre, ControlGestos, Deslizamiento, ManoDetectada,
+    Monitor, Ventana, _activar_ventana, _area_trabajo_de_ventana, _limitar_posicion, apertura_pinza,
+    centro_palma, clasificar, dedos_extendidos, factor_zoom, monitor_vecino,
+    posicion_ventana, rect_en_monitor,
+    trasladar_ventana_en_primer_plano,
 )
+from selector_ventanas import OpcionVentana, SelectorVentanas
 
 MUNECA = (0.50, 0.90)
 
@@ -98,8 +104,10 @@ def test_palma_abierta_con_el_pulgar_cerca_del_indice_no_es_ok():
     assert clasificar(puntos) == "palma"
 
 
-def test_senalar_es_desconocido():
-    assert clasificar(mano(indice=True)) == "desconocido"
+def test_senalar_es_indice_extendido_con_o_sin_pulgar():
+    assert clasificar(mano(indice=True)) == "señalar"
+    assert clasificar(mano(pulgar=True, indice=True)) == "señalar"
+    assert clasificar(mano(indice=True, menique=True)) == "desconocido"
 
 
 def test_un_puno_a_medias_no_es_puno():
@@ -165,11 +173,12 @@ class VentanaFalsa:
         self.tamanios = []
         self.restauraciones = 0
 
-    def achicar(self, ancho, alto):
+    def achicar(self, ancho, alto, area):
         self.achiques.append((ancho, alto))
-        self.rect = (self.rect[0], self.rect[1], ancho, alto)
+        x, y = _limitar_posicion(self.rect[:2], (ancho, alto), area)
+        self.rect = (x, y, ancho, alto)
 
-    def ubicar(self, x, y, ancho, alto):
+    def ubicar(self, x, y, ancho, alto, area=None):
         self.movimientos.append((x, y))
         self.tamanios.append((ancho, alto))
         self.rect = (x, y, ancho, alto)
@@ -225,14 +234,15 @@ def test_la_ventana_agarrada_sigue_a_la_mano():
     confirmar_puno(agarre)                           # ancla en (100, 100)
     for _ in range(30):
         agarre.actualizar("puno", (0.6, 0.55))       # la mano se queda ahí: la ventana llega
-    assert ventana.movimientos[-1] == approx((200.0, 150.0), abs=ZONA_MUERTA)
+    assert ventana.movimientos[-1] == approx((200.0, 150.0))
 
 
 def test_la_ventana_arranca_suave_y_frena():
     ventana = VentanaFalsa()
     agarre = Agarre(PANTALLA, CHICO, lambda: ventana, sensibilidad=1.0)
     confirmar_puno(agarre)
-    agarre.actualizar("puno", (0.6, 0.55))           # objetivo: (200, 150)
+    for _ in range(2):
+        agarre.actualizar("puno", (0.6, 0.55))       # objetivo: (200, 150)
     primero = ventana.movimientos[0]
     assert primero == approx((100 + 100 * ANIMACION, 100 + 50 * ANIMACION), abs=0.5)
     assert primero != approx((200.0, 150.0), abs=5)  # el primer cuadro no salta al objetivo
@@ -247,11 +257,60 @@ def test_el_temblor_de_la_mano_no_mueve_la_ventana():
     assert ventana.movimientos == []
 
 
+def test_arrastre_filtra_un_salto_pero_alcanza_un_desplazamiento_de_cuatro_pixeles():
+    ventana = VentanaFalsa()
+    agarre = Agarre(PANTALLA, CHICO, lambda: ventana)
+    confirmar_puno(agarre)
+    for posicion in ((0.70, 0.30), (0.50, 0.50), (0.50, 0.50)):
+        agarre.actualizar("puno", posicion)
+    assert ventana.movimientos == []
+    for _ in range(20):
+        agarre.actualizar("puno", (0.504, 0.50))
+    assert ventana.movimientos[-1] == approx((104, 100))
+
+
+def test_agarre_usa_el_area_util_del_monitor_actual_para_achicar_arrastrar_y_hacer_zoom():
+    ventana = VentanaFalsa(rect=(-550, 1500, 450, 450))
+    ventana.manejador = 40
+    principal = Monitor(1, (0, 0, 1000, 800), (0, 0, 1000, 760))
+    secundario = Monitor(2, (-1000, 1000, 0, 1800), (-980, 1020, 0, 1750))
+    agarre = Agarre(_area_trabajo_de_ventana, CHICO, lambda: ventana)
+    with (patch("manos._monitores", return_value=[principal, secundario]),
+          patch("manos._usuario") as usuario):
+        usuario.return_value.MonitorFromWindow.return_value = secundario.manejador
+        confirmar_puno(agarre)
+        usuario.return_value.MonitorFromWindow.assert_called_once_with(40, 2)
+    assert ventana.rect == (-550, 1500, 320, 240)
+    for _ in range(30):
+        agarre.actualizar("puno", (0.1, 0.1))
+    assert ventana.rect[:2] == approx((-942, 1108))
+    for _ in range(40):
+        agarre.actualizar("puno", (0.8, 0.8), PINZA_ABIERTA)
+        x, y, ancho, alto = ventana.rect
+        assert -980 <= x <= -ancho
+        assert 1020 <= y <= 1750 - alto
+
+
+def test_ventana_respeta_el_borde_aun_si_la_aplicacion_impone_tamanio_minimo():
+    ventana = Ventana.__new__(Ventana)
+    ventana.rect = (1400, 700, 700, 500)
+    posiciones = iter(((1680, 660, 500, 350), (1500, 550, 500, 350)))
+    with (patch.object(ventana, "_rect", side_effect=posiciones),
+          patch.object(ventana, "_colocar") as colocar):
+        ventana.ubicar(1800, 750, 320, 240, area=(1000, 100, 2000, 900))
+        assert colocar.call_args_list == [
+            ((1680, 660, 320, 240), {}),
+            ((1500, 550), {"extra": Ventana._NO_SIZE}),
+        ]
+    assert ventana.rect == (1500, 550, 500, 350)
+
+
 def test_abrir_la_mano_restaura_la_ventana():
     ventana = VentanaFalsa()
     agarre = Agarre(PANTALLA, CHICO, lambda: ventana)
     confirmar_puno(agarre)
-    agarre.actualizar("puno", (0.6, 0.5))
+    for _ in range(2):
+        agarre.actualizar("puno", (0.6, 0.5))
     for _ in range(Agarre.MARGEN_PERDIDAS + 1):
         agarre.actualizar("palma", (0.6, 0.5))
     assert agarre.agarrando is False
@@ -366,3 +425,353 @@ def test_sin_pinza_el_tamanio_queda_como_esta():
     for _ in range(10):
         agarre.actualizar("puno", (0.6, 0.5))
     assert all(t == approx(CHICO) for t in ventana.tamanios)
+
+
+def test_direccion_del_deslizamiento_respeta_la_imagen_espejada():
+    for centro, direccion in (((0.66, 0.50), "derecha"), ((0.34, 0.50), "izquierda"),
+                              ((0.50, 0.34), "arriba"), ((0.50, 0.66), "abajo")):
+        gesto = Deslizamiento()
+        assert gesto.actualizar((0.50, 0.50), 0.0) is None
+        assert gesto.actualizar((0.51, 0.50), 0.14) is None
+        assert gesto.actualizar(centro, 0.22) == direccion
+        assert gesto.actualizar(centro, 0.30) is None
+
+
+def test_deslizamiento_espera_palma_estable_e_ignora_diagonales_y_movimiento_lento():
+    gesto = Deslizamiento()
+    assert gesto.actualizar((0.50, 0.50), 0.00) is None
+    assert gesto.actualizar((0.66, 0.50), 0.05) is None
+    assert gesto.actualizar((0.66, 0.50), 0.20) is None
+    assert gesto.actualizar((0.81, 0.65), 0.30) is None
+    assert gesto.actualizar((0.81, 0.50), 0.90) is None
+
+
+def test_deslizamiento_exige_retirar_la_palma_antes_de_repetir():
+    gesto = Deslizamiento()
+    gesto.actualizar((0.50, 0.50), 0.00)
+    assert gesto.actualizar((0.66, 0.50), 0.15) == "derecha"
+    gesto.actualizar(None, 0.20)
+    gesto.actualizar((0.50, 0.50), 0.23)
+    assert gesto.actualizar((0.66, 0.50), 0.40) is None
+    gesto.actualizar(None, 0.60)
+    gesto.actualizar((0.50, 0.50), 0.65)
+    assert gesto.actualizar((0.66, 0.50), 0.80) == "derecha"
+
+
+PAZ_DOBLE = (
+    ManoDetectada("paz", (0.35, 0.50), 0.8),
+    ManoDetectada("paz", (0.65, 0.50), 0.8),
+)
+
+
+def test_doble_paz_pausa_una_vez_suelta_y_bloquea_las_acciones_hasta_reanudar():
+    ventana = VentanaFalsa()
+    agarre = Agarre(PANTALLA, CHICO, lambda: ventana)
+    traslados = []
+    control = ControlGestos(agarre, traslados.append)
+    puno = ManoDetectada("puno", (0.50, 0.50), 0.1)
+    paz = PAZ_DOBLE[0]
+    palma = ManoDetectada("palma", (0.50, 0.50), 0.9)
+    corrida = ManoDetectada("palma", (0.66, 0.50), 0.9)
+
+    for cuadro in range(12):
+        control.actualizar([puno, paz], cuadro / 10)
+    assert control.activo and agarre.agarrando
+    for instante in (1.25, 1.5, 1.75, 2.0):
+        control.actualizar(PAZ_DOBLE, instante)
+    assert control.activo and agarre.agarrando
+    control.actualizar(PAZ_DOBLE, 2.25)
+    assert not control.activo and not agarre.agarrando
+    assert ventana.restauraciones == 1
+
+    control.actualizar([paz], 2.3)  # una pérdida momentánea no rearma el gesto
+    for cuadro in range(24, 36):
+        control.actualizar(PAZ_DOBLE, cuadro / 10)
+    assert not control.activo
+    for cuadro in range(36, 49):
+        control.actualizar([paz], cuadro / 10)
+    assert not control.activo
+    control.actualizar([palma], 4.9)
+    control.actualizar([palma], 5.05)
+    control.actualizar([corrida], 5.10)
+    for cuadro in range(52, 56):
+        control.actualizar([puno], cuadro / 10)
+    assert traslados == []
+    assert len(ventana.achiques) == 1
+
+    for cuadro in range(60, 71):
+        control.actualizar(PAZ_DOBLE, cuadro / 10)
+    assert control.activo
+    control.actualizar([palma], 7.1)
+    control.actualizar([palma], 7.25)
+    control.actualizar([corrida], 7.3)
+    assert traslados == ["derecha"]
+
+
+def test_doble_paz_reinicia_el_segundo_si_falta_una_mano_o_se_corta_la_camara():
+    control = ControlGestos(Agarre(PANTALLA, CHICO, lambda: None), lambda _: None)
+    for cuadro in range(9):
+        control.actualizar(PAZ_DOBLE, cuadro / 10)
+    control.actualizar(PAZ_DOBLE[:1], 0.9)
+    for cuadro in range(10, 16):
+        control.actualizar(PAZ_DOBLE, cuadro / 10)
+    assert control.activo
+    control.actualizar(PAZ_DOBLE, 2.1)
+    assert control.activo
+    for cuadro in range(22, 32):
+        control.actualizar(PAZ_DOBLE, cuadro / 10)
+    assert not control.activo
+
+
+def test_abrir_el_puno_en_movimiento_suelta_la_ventana_sin_trasladarla():
+    ventana = VentanaFalsa()
+    agarre = Agarre(PANTALLA, CHICO, lambda: ventana)
+    traslados = []
+    control = ControlGestos(agarre, traslados.append)
+    for cuadro in range(agarre.CUADROS_PUNO):
+        control.actualizar([ManoDetectada("puno", (0.50, 0.50), 0.1)], cuadro / 30)
+    for cuadro in range(10):
+        centro = (0.50 + cuadro * 0.03, 0.50)
+        control.actualizar([ManoDetectada("palma", centro, 0.9)], (cuadro + 4) / 30)
+    assert ventana.restauraciones == 1
+    assert traslados == []
+
+
+def test_vecinos_en_las_cuatro_direcciones_con_coordenadas_negativas():
+    origen = Monitor(1, (0, 0, 1000, 800), (0, 0, 1000, 760))
+    izquierda = Monitor(2, (-800, 100, 0, 700), (-800, 100, 0, 660))
+    derecha = Monitor(3, (1000, 300, 1600, 900), (1000, 300, 1600, 860))
+    arriba = Monitor(4, (30, -600, 900, 0), (30, -600, 900, -40))
+    abajo = Monitor(5, (0, 800, 1000, 1600), (0, 800, 1000, 1560))
+    monitores = [derecha, arriba, origen, abajo, izquierda]
+    for direccion, destino in (("izquierda", izquierda), ("derecha", derecha),
+                               ("arriba", arriba), ("abajo", abajo)):
+        assert monitor_vecino(origen, monitores, direccion) == destino
+    assert monitor_vecino(derecha, monitores, "derecha") is None
+
+
+def test_vecino_del_mismo_lado_depende_de_la_altura_de_la_ventana():
+    origen = Monitor(1, (0, 0, 1000, 800), (0, 0, 1000, 800))
+    superior = Monitor(2, (1001, -200, 1500, 400), (1001, -200, 1500, 400))
+    inferior = Monitor(3, (1000, 400, 1500, 1000), (1000, 400, 1500, 1000))
+    monitores = [inferior, superior]
+    assert monitor_vecino(origen, monitores, "derecha", (200, 100, 400, 400)) == superior
+    assert monitor_vecino(origen, monitores, "derecha", (200, 450, 400, 300)) == inferior
+
+
+def test_rect_del_destino_respeta_el_area_util_y_posicion_relativa():
+    origen = (0, 0, 1000, 760)
+    destino = (-800, 40, 0, 640)
+    assert rect_en_monitor((300, 280, 400, 200), origen, destino) == (-600, 240, 400, 200)
+    assert rect_en_monitor((0, 0, 900, 700), origen, destino) == (-800, 40, 800, 600)
+
+
+def test_traslado_maximizado_se_mueve_antes_de_recuperar_la_maximizacion():
+    origen = Monitor(1, (0, 0, 1000, 800), (0, 0, 1000, 760))
+    destino = Monitor(2, (1000, 0, 1800, 600), (1000, 0, 1800, 600))
+    ventana = Ventana.__new__(Ventana)
+    ventana.manejador = 40
+    ventana.maximizada = True
+    ventana.rect = (0, 0, 1000, 760)
+    ventana._rect = lambda: (300, 280, 400, 200)
+    with (patch("manos.ventana_en_primer_plano", return_value=ventana),
+          patch("manos._monitores", return_value=[destino, origen]),
+          patch("manos._usuario") as usuario):
+        usuario.return_value.MonitorFromWindow.return_value = origen.manejador
+        usuario.return_value.SetWindowPos.return_value = True
+        assert trasladar_ventana_en_primer_plano("derecha")
+        operaciones = usuario.return_value.method_calls
+        assert operaciones == [
+            ("MonitorFromWindow", (40, 2), {}),
+            ("ShowWindow", (40, SW_RESTORE), {}),
+            ("SetWindowPos", (40, 0, 1200, 200, 400, 200, Ventana._NO_ZORDER), {}),
+            ("ShowWindow", (40, SW_MAXIMIZE), {}),
+        ]
+        assert not trasladar_ventana_en_primer_plano("izquierda")
+        assert usuario.return_value.ShowWindow.call_count == 2
+
+
+class SelectorFalso:
+    def __init__(self):
+        self.abierto = False
+        self.acciones = []
+
+    def alternar(self):
+        self.abierto = not self.abierto
+        self.acciones.append("abrir" if self.abierto else "cancelar")
+
+    def apuntar(self, punta_indice, _ahora):
+        if punta_indice is not None:
+            self.acciones.append(punta_indice)
+
+    def confirmar(self):
+        self.acciones.append("confirmar")
+        self.abierto = False
+
+    def cerrar(self):
+        if self.abierto:
+            self.acciones.append("cerrar")
+        self.abierto = False
+
+
+def test_ok_abre_una_vez_indice_elige_y_pulgar_confirma_sin_trasladar():
+    selector = SelectorFalso()
+    ventana = VentanaFalsa()
+    traslados = []
+    control = ControlGestos(Agarre(PANTALLA, CHICO, lambda: ventana), traslados.append, selector)
+    ok = ManoDetectada("ok", (0.50, 0.50), 0.1)
+    palma = ManoDetectada("palma", (0.50, 0.50), 1.0)
+    corrida = ManoDetectada("palma", (0.66, 0.50), 1.0)
+    indice = ManoDetectada("señalar", (0.40, 0.30), 0.6, (0.67, 0.45))
+    pulgar = ManoDetectada("pulgar arriba", (0.50, 0.50), 1.0)
+    for cuadro in range(5):
+        control.actualizar([ok], cuadro / 10)
+    assert not selector.abierto
+    for cuadro in range(5, 14):
+        control.actualizar([ok], cuadro / 10)
+    assert selector.abierto and selector.acciones == ["abrir"]
+    control.actualizar([palma], 1.4)
+    control.actualizar([palma], 1.55)
+    control.actualizar([corrida], 1.6)
+    assert selector.acciones == ["abrir"]
+    control.actualizar([indice], 1.7)
+    assert selector.acciones == ["abrir", indice.punta_indice]
+    for cuadro in range(18, 24):
+        control.actualizar([pulgar], cuadro / 10)
+    assert selector.acciones == ["abrir", indice.punta_indice, "confirmar"]
+    assert not selector.abierto
+    assert traslados == [] and ventana.achiques == []
+
+
+def test_ok_con_una_ventana_agarrada_hace_zoom_y_doble_paz_cierra_el_selector():
+    selector = SelectorFalso()
+    ventana = VentanaFalsa()
+    agarre = Agarre(PANTALLA, CHICO, lambda: ventana)
+    control = ControlGestos(agarre, lambda _: None, selector)
+    ok = ManoDetectada("ok", (0.50, 0.50), PINZA_ABIERTA)
+    puno = ManoDetectada("puno", (0.50, 0.50), 0.1)
+    for cuadro in range(10):
+        control.actualizar([puno, ok], cuadro / 10)
+    assert agarre.agarrando and ventana.tamanios and not selector.abierto
+    for cuadro in range(10, 23):
+        control.actualizar([ok], cuadro / 10)
+    assert selector.abierto and not agarre.agarrando
+    for cuadro in range(23, 35):
+        control.actualizar(PAZ_DOBLE, cuadro / 10)
+    assert selector.acciones == ["abrir", "cerrar"]
+    assert not control.activo
+    for cuadro in range(35, 44):
+        control.actualizar([ok], cuadro / 10)
+    assert not selector.abierto
+
+
+def test_repetir_ok_cancela_el_selector_sin_confirmar_ninguna_ventana():
+    selector = SelectorFalso()
+    control = ControlGestos(Agarre(PANTALLA, CHICO, lambda: None), lambda _: None, selector)
+    ok = ManoDetectada("ok", (0.50, 0.50), 0.1)
+    for cuadro in range(6):
+        control.actualizar([ok], cuadro / 10)
+    for cuadro in range(6, 9):
+        control.actualizar([], cuadro / 10)
+    for cuadro in range(9, 17):
+        control.actualizar([ok], cuadro / 10)
+    assert selector.acciones == ["abrir", "cancelar"]
+    assert not selector.abierto
+
+
+def test_activar_una_ventana_minimizada_solicita_restauracion_antes_del_foco():
+    opcion = OpcionVentana(40, 123, "Editor", "DISPLAY2")
+    with (patch("manos._usuario") as usuario,
+          patch("manos._proceso_de_ventana", return_value=123)):
+        usuario.return_value.IsIconic.return_value = True
+        assert _activar_ventana(opcion)
+        assert usuario.return_value.method_calls == [
+            ("IsWindowVisible", (40,), {}), ("IsIconic", (40,), {}),
+            ("ShowWindowAsync", (40, SW_RESTORE), {}), ("SetForegroundWindow", (40,), {}),
+        ]
+
+
+def interfaz_simulada(selector, ancho=720, alto=388):
+    selector._raiz = Mock()
+    selector._lienzo = Mock()
+    selector._lienzo.winfo_width.return_value = ancho
+    selector._lienzo.winfo_height.return_value = alto
+    selector._fuente_tarjeta = Mock()
+    selector._fuente_tarjeta.measure.side_effect = lambda texto: len(texto) * 7
+    selector._fuente_grupo = Mock()
+    selector._estado = Mock()
+    selector._boton = Mock()
+
+
+def centro_de_tarjeta_en_camara(selector, zona):
+    izq, sup, der, inf = selector._zonas[zona]
+    margen = selector.MARGEN_CAMARA
+    ancho, alto = selector._lienzo.winfo_width(), selector._lienzo.winfo_height()
+    return (margen + (1 - 2 * margen) * (izq + der) / (2 * (ancho - 1)),
+            margen + (1 - 2 * margen) * (sup + inf) / (2 * (alto - 1)))
+
+
+def test_selector_agrupa_y_conserva_la_tarjeta_al_retirar_el_indice():
+    terminal = OpcionVentana(40, 123, "Terminal", "DISPLAY1")
+    editor = OpcionVentana(41, 456, "Editor", "DISPLAY2")
+    navegador = OpcionVentana(42, 789, "Navegador", "DISPLAY1")
+    activadas = []
+    selector = SelectorVentanas(lambda: [terminal, editor, navegador], lambda: 12,
+                                 lambda opcion: activadas.append(opcion) or True, lambda *_: 99)
+    interfaz_simulada(selector)
+    selector.abrir()
+    assert list(selector._zonas) == [0, 2, 1]
+    assert selector._zonas[0][1] == selector._zonas[2][1] < selector._zonas[1][1]
+    selector.confirmar()
+    assert activadas == []
+    selector.apuntar(centro_de_tarjeta_en_camara(selector, 0), 0.0)
+    selector.apuntar(None, 0.15)
+    assert selector._seleccion is None
+    editor_en_camara = centro_de_tarjeta_en_camara(selector, 1)
+    selector.apuntar(editor_en_camara, 0.2)
+    selector.apuntar(editor_en_camara, 0.37)
+    assert selector._seleccion is None
+    selector.apuntar(editor_en_camara, 0.48)
+    assert selector._seleccion == 1
+    selector.apuntar(None, 0.51)
+    assert selector._puntero is None
+    assert selector._seleccion == 1
+    selector.confirmar()
+    assert activadas == [editor]
+
+
+def test_selector_pasa_una_pagina_por_cada_vez_que_se_apunta_al_control():
+    opciones = [OpcionVentana(i, 123, f"Ventana {i}", "DISPLAY2") for i in range(12)]
+    selector = SelectorVentanas(lambda: opciones, lambda: None, lambda _: True, lambda *_: 99)
+    interfaz_simulada(selector, ancho=400, alto=250)
+    selector.abrir()
+    assert len(selector._paginas) == 3
+    siguiente = centro_de_tarjeta_en_camara(selector, "siguiente")
+    for instante in (0.0, 0.2, 0.5, 0.7, 1.0, 1.2):
+        selector.apuntar(siguiente, instante)
+    assert selector._pagina == 1
+    selector.apuntar(None, 1.25)
+    for instante in (1.3, 1.5, 1.8):
+        selector.apuntar(siguiente, instante)
+    assert selector._pagina == 2
+    assert "siguiente" not in selector._zonas
+
+
+def test_selector_espera_el_foco_real_y_conserva_la_seleccion_si_windows_lo_impide():
+    opcion = OpcionVentana(40, 123, "Editor", "DISPLAY2")
+    foco = 12
+    selector = SelectorVentanas(lambda: [opcion], lambda: foco, lambda _: True, lambda *_: 99)
+    interfaz_simulada(selector)
+    selector.abrir()
+    selector._elegir(0)
+    with patch("selector_ventanas.monotonic", return_value=10.0):
+        selector.confirmar()
+    assert selector.abierto and selector._pendiente is not None
+    with patch("selector_ventanas.monotonic", return_value=10.5):
+        selector.procesar_eventos()
+    assert selector.abierto and selector._pendiente is None
+    assert "haz clic en Activar" in selector._estado.set.call_args.args[0]
+    assert selector._seleccion == 0
+    foco = opcion.manejador
+    selector.confirmar()
+    assert not selector.abierto

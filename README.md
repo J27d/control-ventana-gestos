@@ -1,8 +1,9 @@
 # Gestos con la mano
 
 Corre en la consola, sin ventana de cámara. Reconoce cinco gestos frente a la
-cámara y actúa sobre la ventana que esté en primer plano: cerrar el puño la
-agarra, la achica y la mueve con la mano; abrir la mano la restaura.
+cámara y actúa sobre la ventana que esté en primer plano. Con el puño puedes
+arrastrarla y con la palma puedes enviarla a otro monitor. El gesto de paz con
+ambas manos pausa o reanuda el control.
 
     mediapipe -> 21 puntos -> ~5 reglas -> etiqueta -> ventana del escritorio
 
@@ -22,16 +23,61 @@ junto a `manos.py`. Se cierra con `Ctrl+C`.
 | Etiqueta | Regla |
 | --- | --- |
 | `puno` | ningún dedo extendido; además agarra la ventana |
-| `palma` | 4 o 5 dedos extendidos |
-| `paz` | índice y mayor extendidos, anular y meñique no |
-| `pulgar arriba` | solo el pulgar extendido, apuntando hacia arriba |
-| `ok` | pulgar e índice tocándose, índice doblado, los otros tres arriba |
-| `desconocido` | cualquier otra cosa (por ejemplo, señalar) |
+| `palma` | 4 o 5 dedos extendidos. Úsala para cambiar de monitor |
+| `paz` | índice y mayor extendidos, anular y meñique doblados. Hazlo con ambas manos a la vez durante un segundo para pausar o reanudar |
+| `pulgar arriba` | solo el pulgar extendido, apuntando hacia arriba. Confirma la ventana elegida |
+| `ok` | pulgar e índice tocándose, índice doblado, los otros tres arriba. Sostenlo medio segundo para abrir o cerrar el selector |
+| `señalar` | índice extendido, medio, anular y meñique doblados. Mueve el cursor en el selector |
+| `desconocido` | cualquier otra postura |
 
 Un dedo está extendido cuando su punta queda más lejos de la muñeca que su
 articulación media. El pulgar se mide contra el nudillo del meñique. Todo se
 mide en píxeles: las coordenadas normalizadas de mediapipe deforman las
 distancias en cuadros que no son cuadrados.
+
+## Elegir otra ventana
+
+Con el control activo y la ventana suelta, muestra solo la mano haciendo **OK**
+durante medio segundo. El selector muestra tarjetas con los títulos de las
+ventanas agrupadas por monitor.
+
+1. Extiende el **índice** y muévelo delante de la cámara para guiar el cursor
+   del selector. Mantén el cursor sobre una tarjeta un cuarto de segundo para
+   seleccionarla. Si hay más páginas, apunta un instante a **Anterior** o
+   **Siguiente**.
+2. Cambia al **pulgar arriba** para darle el foco a la ventana resaltada.
+   La tarjeta conserva la selección cuando dejas de señalar. También puedes
+   elegir una tarjeta con el ratón y hacer clic en **Activar**.
+3. Para cerrar el selector sin cambiar de ventana, vuelve a mantener **OK**
+   medio segundo o pulsa **Esc**.
+
+Al confirmar, el selector se cierra cuando Windows da el foco a la ventana.
+Si Windows impide el cambio, la opción queda visible y puedes pulsar
+**Activar**. Una vez enfocada, la ventana queda disponible para el puño y
+para el traslado entre pantallas.
+
+## Pasar la ventana a otro monitor
+
+Pon la ventana en primer plano, muestra la palma abierta y mantenla quieta un
+instante. Después, deslízala con un movimiento corto hacia la derecha, la
+izquierda, arriba o abajo. Se usa la disposición de pantallas configurada en
+Windows, tomando como punto de partida el monitor de esa ventana. Si hay dos
+monitores en la misma dirección, se prioriza el que está alineado con la
+ventana. Si en esa dirección no hay destino, la ventana se queda donde está.
+
+La ventana conserva una posición relativa dentro del área útil del monitor
+de destino y, si estaba maximizada, vuelve a maximizarse allí. Baja o cierra
+la palma antes de hacer otro traslado.
+
+## Pausar y reanudar
+
+Mantén el gesto de paz con ambas manos a la vez durante un segundo. El tiempo
+empieza a contar cuando se detectan los dos gestos en el mismo cuadro. Si uno
+desaparece antes de completar el segundo, el conteo vuelve a empezar.
+
+La consola muestra si el control está activo o pausado. Al pausar, la ventana
+que estuvieras agarrando se restaura. La cámara sigue disponible para detectar
+el gesto de reanudación. Baja al menos una mano brevemente antes de repetirlo.
 
 ## Agarrar la ventana en primer plano
 
@@ -40,9 +86,10 @@ Para mover una ventana, se la pone en primer plano y se cierra el puño:
 - el puño tiene que estar cerrado de verdad —cada punta bien cerca de la
   muñeca— y sostenerse `CUADROS_PUNO` = 4 cuadros (~130 ms) antes de agarrar:
   mientras la mano se va cerrando no pasa nada;
-- la ventana se achica a 320×240 y queda agarrada donde estaba;
-- mover la mano por el cuadro de la cámara la lleva por la pantalla, sin
-  saltarse los bordes;
+- la ventana se achica a 320×240 dentro del monitor donde estaba al cerrar
+  el puño;
+- mover la mano por el cuadro de la cámara la arrastra por el área útil de
+  ese monitor, respetando sus bordes y la barra de tareas;
 - al abrir la mano vuelve a su tamaño y posición originales (o maximizada, si lo
   estaba).
 
@@ -69,21 +116,24 @@ mide en unidades de la propia mano (distancia pulgar-índice / muñeca-nudillo):
 
 La mano se mide en anchos de cámara — (x/ancho, y/ancho), no (x/ancho, y/alto) —
 así los dos ejes comparten unidad y una diagonal de la mano sigue siendo
-diagonal en pantalla. Además:
+diagonal en pantalla. Se usa la mediana de los últimos tres cuadros para
+descartar un salto aislado. La ventana termina en la posición calculada una
+vez que se estabiliza la mano.
 
 | Constante | Valor | Qué hace |
 | --- | --- | --- |
-| `SENSIBILIDAD` | 1.4 | recorrido de ventana por recorrido de mano; más grande, más sensible |
+| `SENSIBILIDAD` | 1.0 | recorrido de ventana por recorrido de mano. Un valor mayor recorre más pantalla |
 | `ANIMACION` | 0.35 | fracción del camino que falta por cuadro: arranca rápido y frena solo |
-| `ZONA_MUERTA` | 6 px | por debajo de eso es temblor de la mano y la ventana no se mueve |
+| `ZONA_MUERTA` | 0.0035 | desplazamiento de la mano por debajo del cual se conserva el último objetivo, medido en anchos de cámara |
 
 ## Tests
 
     .venv/Scripts/python -m pip install pytest
     .venv/Scripts/python -m pytest -q test_manos.py
 
-Los tests fijan las reglas geométricas con manos sintéticas y el ciclo de
-agarre con una ventana falsa.
+Los tests cubren el clasificador, la pausa, el deslizamiento y el selector
+con manos sintéticas. También prueban el agarre, el traslado y la
+confirmación del foco con ventanas simuladas.
 
 ## Lo que esto no hace
 

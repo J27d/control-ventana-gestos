@@ -4,16 +4,26 @@
       (el 20%)                                   (el 20%)                 (el 80%)
 
 Corre en la consola, sin ventana de cámara, y actúa sobre la ventana que esté
-en primer plano: cerrar el puño la agarra, la achica y la mueve con la mano;
-abrir la mano la restaura. Se cierra con Ctrl+C.
+en primer plano: cerrar el puño la agarra, abrir la mano la restaura y deslizar
+la palma la pasa a otro monitor. El gesto de paz con ambas manos pausa o
+reanuda el control.
+Se cierra con Ctrl+C.
 
 Nada se entrena aquí: no hay dataset propio, ni modelo propio, ni GPU.
 """
 
 import math
+import os
 import sys
+import time
 import urllib.request
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
+from typing import Optional
+
+from selector_ventanas import OpcionVentana, SelectorVentanas
 
 # Índices de los puntos que devuelve el modelo de mediapipe: 0 muñeca,
 # pulgar (1-4), índice (5-8), mayor (9-12), anular (13-16), meñique (17-20).
@@ -35,11 +45,11 @@ URL_MODELO = (
 TAMANIO_CHICO = (320, 240)
 
 # Tacto del arrastre: más de 1 recorre más pantalla con el mismo movimiento de
-# mano; la animación es la fracción del camino que falta que se hace por cuadro
-# (arranca rápido y frena sola); por debajo de la zona muerta es temblor.
-SENSIBILIDAD = 1.4
+# mano; la animación es la fracción del camino que falta que se hace por cuadro.
+# La zona muerta se mide como fracción del ancho de la cámara.
+SENSIBILIDAD = 1.0
 ANIMACION = 0.35
-ZONA_MUERTA = 6.0
+ZONA_MUERTA = 0.0035
 
 # Para darlo por puño, cada punta tiene que quedar bastante más cerca de la
 # muñeca que su articulación: un puño a medio cerrar ya las acerca, pero no tanto.
@@ -54,7 +64,9 @@ ZOOM_MINIMO = 0.5
 ZOOM_MAXIMO = 3.0
 
 # Ventanas del escritorio que nunca se agarran (se rompería la interfaz).
-CLASES_PROTEGIDAS = {"Progman", "WorkerW", "Shell_TrayWnd", "Windows.UI.Core.CoreWindow"}
+CLASES_PROTEGIDAS = {
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow",
+}
 
 # ShowWindow
 SW_MAXIMIZE = 3
@@ -81,7 +93,7 @@ def dedos_extendidos(puntos):
 
 
 def clasificar(puntos):
-    """Nombra el gesto de una mano: puno, palma, paz, pulgar arriba, ok o desconocido."""
+    """Clasifica la postura de una mano a partir de sus puntos."""
     pulgar, indice, mayor, anular, menique = dedos_extendidos(puntos)
     escala = _distancia(puntos[MUNECA], puntos[MAYOR_NUDILLO]) or 1e-6
 
@@ -104,6 +116,8 @@ def clasificar(puntos):
         return "pulgar arriba" if puntos[PULGAR_PUNTA][1] < puntos[PULGAR_ARTICULACION][1] else "desconocido"
     if indice and mayor and not (anular or menique):
         return "paz"
+    if indice and not (mayor or anular or menique):
+        return "señalar"
     if not (pulgar or indice or mayor or anular or menique) and _bien_doblado(puntos):
         return "puno"
     return "desconocido"
@@ -138,8 +152,19 @@ def centro_palma(puntos):
     )
 
 
-def posicion_ventana(ancla_mano, ancla_ventana, mano, pantalla, ventana, ganancia=1.0):
-    """Adónde iría la ventana si la mano está en `mano`, sin salirse de la pantalla.
+def _limitar_posicion(posicion, tamanio, area):
+    x, y = posicion
+    ancho, alto = tamanio
+    izquierda, arriba, derecha, abajo = area
+    return (
+        min(max(x, izquierda), max(izquierda, derecha - ancho)),
+        min(max(y, arriba), max(arriba, abajo - alto)),
+    )
+
+
+def posicion_ventana(ancla_mano, ancla_ventana, mano, pantalla, ventana, ganancia=1.0,
+                     origen=(0, 0)):
+    """Adónde iría la ventana con la mano en `mano`, dentro del área útil.
 
     La mano va en anchos de cámara — (x/ancho, y/ancho), no (x/ancho, y/alto) —
     así los dos ejes se miden en la misma unidad: una diagonal de la mano sigue
@@ -148,20 +173,19 @@ def posicion_ventana(ancla_mano, ancla_ventana, mano, pantalla, ventana, gananci
     escala = pantalla[0] * ganancia
     x = ancla_ventana[0] + (mano[0] - ancla_mano[0]) * escala
     y = ancla_ventana[1] + (mano[1] - ancla_mano[1]) * escala
-    return (
-        min(max(0.0, x), pantalla[0] - ventana[0]),
-        min(max(0.0, y), pantalla[1] - ventana[1]),
-    )
+    izquierda, arriba = origen
+    return _limitar_posicion((x, y), ventana,
+                             (izquierda, arriba, izquierda + pantalla[0], arriba + pantalla[1]))
 
 
 class Agarre:
     """Ciclo de vida del arrastre de la ventana que está en primer plano.
 
     El puño agarra la ventana, la achica y la mueve con la mano; abrir la mano
-    la restaura. El arrastre es relativo al punto donde se cerró el puño, así
-    la ventana no salta. El movimiento se anima por cuadros (frena solo) y una
-    zona muerta ignora el temblor de la mano. Un parpadeo del detector no la
-    suelta.
+    la restaura. El arrastre es relativo al punto donde se cerró el puño y
+    queda dentro del área útil del monitor donde se agarró la ventana.
+    `pantalla` puede ser una función que devuelve esa área para una ventana,
+    o un par ancho/alto para una pantalla con origen en (0, 0).
     """
 
     MARGEN_PERDIDAS = 5
@@ -169,14 +193,18 @@ class Agarre:
 
     def __init__(self, pantalla, tamanio_chico, ventana_en_primer_plano,
                  sensibilidad=SENSIBILIDAD, animacion=ANIMACION, zona_muerta=ZONA_MUERTA):
-        self.pantalla = pantalla
+        self._area_de_ventana = pantalla if callable(pantalla) else lambda _: (0, 0, *pantalla)
         self.tamanio_chico = tamanio_chico
         self.sensibilidad = sensibilidad
         self.animacion = animacion
         self.zona_muerta = zona_muerta
         self._ventana_en_primer_plano = ventana_en_primer_plano
         self._ventana = None   # la ventana agarrada, si hay
+        self._area = None
+        self._pantalla = None
         self._ancla = None     # (mano, esquina) del momento en que se cerró el puño
+        self._muestras_mano = deque(maxlen=3)
+        self._mano_filtrada = None
         self._posicion = None  # dónde está la ventana ahora, animada, en px
         self._tamanio = None   # cuánto mide ahora la ventana, animado
         self._perdidas = 0
@@ -217,17 +245,22 @@ class Agarre:
         ventana = self._ventana_en_primer_plano()
         if ventana is None:
             return
-        ventana.achicar(*self.tamanio_chico)
+        area = self._area_de_ventana(ventana)
+        if area is None:
+            return
+        izquierda, arriba, derecha, abajo = area
+        self._area = area
+        self._pantalla = (derecha - izquierda, abajo - arriba)
+        ancho = min(self.tamanio_chico[0], self._pantalla[0])
+        alto = min(self.tamanio_chico[1], self._pantalla[1])
+        ventana.achicar(ancho, alto, area)
         x, y = ventana.rect[:2]
-        # que nazca ya dentro de la pantalla: el ancla es esa esquina
-        x = min(max(0, x), self.pantalla[0] - self.tamanio_chico[0])
-        y = min(max(0, y), self.pantalla[1] - self.tamanio_chico[1])
-        if (x, y) != ventana.rect[:2]:
-            ventana.ubicar(x, y, *self.tamanio_chico)
         self._ventana = ventana
         self._ancla = (mano, (float(x), float(y)))
+        self._muestras_mano.extend((mano, mano, mano))
+        self._mano_filtrada = mano
         self._posicion = (float(x), float(y))
-        self._tamanio = (float(self.tamanio_chico[0]), float(self.tamanio_chico[1]))
+        self._tamanio = (float(ancho), float(alto))
 
     def _mover(self, mano, pinza):
         objetivo_tamanio = self._tamanio_objetivo(pinza)
@@ -239,25 +272,30 @@ class Agarre:
                 self._tamanio[0] + dw * self.animacion,
                 self._tamanio[1] + dh * self.animacion,
             )
+        # La mediana descarta saltos de un solo cuadro. La zona muerta compara
+        # la mano filtrada con su último objetivo, independientemente del monitor.
+        self._muestras_mano.append(mano)
+        centro = tuple(median(eje) for eje in zip(*self._muestras_mano))
+        if max(abs(a - b) for a, b in zip(centro, self._mano_filtrada)) >= self.zona_muerta:
+            self._mano_filtrada = centro
+
         mano_inicial, ventana_inicial = self._ancla
         objetivo = posicion_ventana(
-            mano_inicial, ventana_inicial, mano, self.pantalla, self._tamanio,
-            self.sensibilidad,
+            mano_inicial, ventana_inicial, self._mano_filtrada, self._pantalla, self._tamanio,
+            self.sensibilidad, origen=self._area[:2],
         )
         dx = objetivo[0] - self._posicion[0]
         dy = objetivo[1] - self._posicion[1]
-        animar_posicion = max(abs(dx), abs(dy)) >= self.zona_muerta
-        if animar_posicion:
-            # animación: cada cuadro hace una fracción del camino que falta, así
-            # arranca rápido y frena solo al llegar
-            self._posicion = (
+        posicion = objetivo
+        if max(abs(dx), abs(dy)) > 1.0:
+            posicion = (
                 self._posicion[0] + dx * self.animacion,
                 self._posicion[1] + dy * self.animacion,
             )
-        if animar_tamanio or animar_posicion:
-            self._ventana.ubicar(
-                self._posicion[0], self._posicion[1], self._tamanio[0], self._tamanio[1]
-            )
+        posicion = _limitar_posicion(posicion, self._tamanio, self._area)
+        if animar_tamanio or posicion != self._posicion:
+            self._posicion = posicion
+            self._ventana.ubicar(*posicion, *self._tamanio, area=self._area)
 
     def _tamanio_objetivo(self, pinza):
         """Tamaño al que va la ventana: sin la pinza de la otra mano, el que tiene."""
@@ -265,8 +303,8 @@ class Agarre:
             return self._tamanio
         factor = factor_zoom(pinza)
         return (
-            min(self.tamanio_chico[0] * factor, self.pantalla[0]),
-            min(self.tamanio_chico[1] * factor, self.pantalla[1]),
+            min(self.tamanio_chico[0] * factor, self._pantalla[0]),
+            min(self.tamanio_chico[1] * factor, self._pantalla[1]),
         )
 
     def soltar(self):
@@ -274,10 +312,234 @@ class Agarre:
         if self._ventana is not None:
             self._ventana.restaurar()
         self._ventana = None
+        self._area = None
+        self._pantalla = None
         self._ancla = None
+        self._muestras_mano.clear()
+        self._mano_filtrada = None
         self._posicion = None
         self._tamanio = None
         self._perdidas = 0
+        self._puno_seguidos = 0
+
+
+@dataclass(frozen=True)
+class ManoDetectada:
+    gesto: str
+    centro: tuple[float, float]
+    apertura: float
+    punta_indice: Optional[tuple[float, float]] = None
+
+
+class Deslizamiento:
+    """Reconoce un movimiento cardinal después de mostrar la palma quieta."""
+
+    TIEMPO_ESTABLE = 0.12
+    TIEMPO_MAXIMO = 0.55
+    TIEMPO_REARME = 0.18
+    RADIO_ESTABLE = 0.025  # fracciones del ancho de la cámara
+    DISTANCIA = 0.13
+    DOMINANCIA = 1.35
+
+    def __init__(self):
+        self._ancla = None
+        self._desde = None
+        self._inicio_movimiento = None
+        self._ultima_palma = None
+        self._consumido = False
+
+    def actualizar(self, centro, ahora):
+        if centro is None:
+            self._ancla = None
+            self._inicio_movimiento = None
+            if self._ultima_palma is not None and ahora - self._ultima_palma >= self.TIEMPO_REARME:
+                self._consumido = False
+            return None
+
+        self._ultima_palma = ahora
+        if self._consumido:
+            return None
+        if self._ancla is None:
+            self._ancla, self._desde = centro, ahora
+            return None
+
+        dx, dy = centro[0] - self._ancla[0], centro[1] - self._ancla[1]
+        if self._inicio_movimiento is None:
+            if max(abs(dx), abs(dy)) <= self.RADIO_ESTABLE:
+                return None
+            if ahora - self._desde < self.TIEMPO_ESTABLE:
+                self._ancla, self._desde = centro, ahora
+                return None
+            self._inicio_movimiento = ahora
+        elif ahora - self._inicio_movimiento > self.TIEMPO_MAXIMO:
+            self._ancla, self._desde = centro, ahora
+            self._inicio_movimiento = None
+            return None
+
+        direccion = None
+        if abs(dx) >= self.DISTANCIA and abs(dx) >= self.DOMINANCIA * abs(dy):
+            direccion = "derecha" if dx > 0 else "izquierda"
+        elif abs(dy) >= self.DISTANCIA and abs(dy) >= self.DOMINANCIA * abs(dx):
+            direccion = "abajo" if dy > 0 else "arriba"
+        if direccion is not None:
+            self._consumido = True
+        return direccion
+
+
+class GestoSostenido:
+    """Dispara una vez tras sostener la postura y se rearma al retirarla."""
+
+    TIEMPO_REARME = 0.18
+
+    def __init__(self, duracion):
+        self._duracion = duracion
+        self._inicio = None
+        self._ultimo = None
+        self._consumido = False
+
+    def interrumpir(self):
+        self._inicio = None
+
+    def actualizar(self, presente, ahora):
+        if not presente:
+            self.interrumpir()
+            if self._ultimo is not None and ahora - self._ultimo >= self.TIEMPO_REARME:
+                self._consumido = False
+            return False
+        self._ultimo = ahora
+        if self._inicio is None:
+            self._inicio = ahora
+        if not self._consumido and ahora - self._inicio >= self._duracion:
+            self._consumido = True
+            return True
+        return False
+
+
+class ControlGestos:
+    """Coordina el arrastre, el traslado, el selector y la pausa."""
+
+    TIEMPO_PAZ = 1.0
+    TIEMPO_OK = 0.5
+    TIEMPO_PULGAR = 0.18
+    CORTE_DE_CUADROS = 0.30
+
+    def __init__(self, agarre, trasladar, selector=None):
+        self.activo = True
+        self._agarre = agarre
+        self._trasladar = trasladar
+        self._selector = selector
+        self._deslizamiento = Deslizamiento()
+        self._paz = GestoSostenido(self.TIEMPO_PAZ)
+        self._ok = GestoSostenido(self.TIEMPO_OK)
+        self._pulgar = GestoSostenido(self.TIEMPO_PULGAR)
+        self._ultimo_cuadro = None
+
+    def actualizar(self, manos, ahora):
+        if self._ultimo_cuadro is not None and ahora - self._ultimo_cuadro > self.CORTE_DE_CUADROS:
+            self._paz.interrumpir()
+            self._ok.interrumpir()
+            self._pulgar.interrumpir()
+            self._deslizamiento.actualizar(None, ahora)
+            if self._selector is not None and self._selector.abierto:
+                self._selector.apuntar(None, ahora)
+        self._ultimo_cuadro = ahora
+
+        manos_en_paz = sum(mano.gesto == "paz" for mano in manos)
+        if self._paz.actualizar(manos_en_paz == 2, ahora):
+            self.activo = not self.activo
+            self._agarre.soltar()
+            if self._selector is not None:
+                self._selector.cerrar()
+            self._ok.actualizar(False, ahora)
+            self._pulgar.actualizar(False, ahora)
+            self._deslizamiento.actualizar(None, ahora)
+            return "paz"
+
+        puno = next((mano for mano in manos if mano.gesto == "puno"), None)
+        principal = puno or (manos[0] if manos else None)
+        gesto = principal.gesto if principal is not None else None
+        if not self.activo:
+            self._ok.actualizar(False, ahora)
+            self._deslizamiento.actualizar(None, ahora)
+            return "paz" if manos_en_paz else None
+        if self._selector is not None and self._actualizar_selector(manos, ahora):
+            self._deslizamiento.actualizar(None, ahora)
+            return gesto
+
+        estaba_agarrando = self._agarre.agarrando
+        pinza = next((mano.apertura for mano in manos if mano is not puno), None) if puno else None
+        self._agarre.actualizar(gesto, principal.centro if principal else None, pinza)
+
+        palmas = [mano.centro for mano in manos if mano.gesto == "palma"]
+        palma_libre = len(palmas) == 1 and not (puno or manos_en_paz or estaba_agarrando)
+        direccion = self._deslizamiento.actualizar(palmas[0] if palma_libre else None, ahora)
+        if direccion is not None:
+            self._trasladar(direccion)
+        return gesto
+
+    def _actualizar_selector(self, manos, ahora):
+        mano = manos[0] if len(manos) == 1 else None
+        gesto = mano.gesto if mano is not None else None
+        if self._ok.actualizar(gesto == "ok" and not self._agarre.agarrando, ahora):
+            self._selector.alternar()
+            return True
+
+        abierto = self._selector.abierto
+        confirmar = self._pulgar.actualizar(abierto and gesto == "pulgar arriba", ahora)
+        if abierto:
+            self._selector.apuntar(mano.punta_indice if gesto == "señalar" else None, ahora)
+            if confirmar:
+                self._selector.confirmar()
+        return abierto
+
+
+@dataclass(frozen=True)
+class Monitor:
+    manejador: int
+    rect: tuple[int, int, int, int]
+    area_trabajo: tuple[int, int, int, int]
+    dispositivo: str = ""
+
+
+def monitor_vecino(origen, monitores, direccion, rect_ventana=None):
+    """Elige el vecino que mejor sigue la dirección desde la ventana."""
+    eje, signo = {"derecha": (0, 1), "izquierda": (0, -1),
+                  "abajo": (1, 1), "arriba": (1, -1)}[direccion]
+    otro = 1 - eje
+    rect = origen.rect
+    borde = rect[eje + 2] if signo > 0 else -rect[eje]
+    centro = (rect[otro] + rect[otro + 2]) / 2
+    if rect_ventana is not None:
+        centro = rect_ventana[otro] + rect_ventana[otro + 2] / 2
+        centro = min(max(centro, rect[otro]), rect[otro + 2])
+    candidatos = []
+    for monitor in monitores:
+        destino = monitor.rect
+        borde_vecino = destino[eje] if signo > 0 else -destino[eje + 2]
+        distancia = borde_vecino - borde
+        if distancia < 0:
+            continue
+        solape = min(rect[otro + 2], destino[otro + 2]) - max(rect[otro], destino[otro])
+        desvio = max(destino[otro] - centro, centro - destino[otro + 2], 0)
+        orden = (solape <= 0, desvio > 0, math.hypot(distancia, desvio), -solape)
+        candidatos.append((orden, monitor))
+    return min(candidatos, key=lambda candidato: candidato[0], default=(None, None))[1]
+
+
+def rect_en_monitor(rect, origen, destino):
+    """Conserva el tamaño y la posición relativa dentro del área útil que quepan."""
+    x, y, ancho, alto = rect
+    posiciones = []
+    tamanios = []
+    for eje, posicion, tamanio in ((0, x, ancho), (1, y, alto)):
+        espacio_origen = origen[eje + 2] - origen[eje] - tamanio
+        proporcion = (posicion - origen[eje]) / espacio_origen if espacio_origen > 0 else 0.5
+        proporcion = min(max(proporcion, 0), 1)
+        espacio_destino = destino[eje + 2] - destino[eje]
+        tamanio = min(tamanio, espacio_destino)
+        posiciones.append(round(destino[eje] + proporcion * (espacio_destino - tamanio)))
+        tamanios.append(tamanio)
+    return (*posiciones, *tamanios)
 
 
 def _usuario():
@@ -292,11 +554,63 @@ def _usuario():
         wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_uint,
     ]
+    u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    u.MonitorFromWindow.restype = wintypes.HMONITOR
     u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     u.IsZoomed.argtypes = [wintypes.HWND]
     u.GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
     u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(ctypes.c_ulong)]
     return u
+
+
+def _monitores():
+    import ctypes
+    from ctypes import wintypes
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    tipo_callback = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+        wintypes.LPARAM,
+    )
+    u = _usuario()
+    u.EnumDisplayMonitors.argtypes = [
+        wintypes.HDC, ctypes.POINTER(wintypes.RECT), tipo_callback, wintypes.LPARAM,
+    ]
+    u.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MonitorInfo)]
+    monitores = []
+
+    @tipo_callback
+    def agregar(manejador, _contexto, _rect, _datos):
+        info = MonitorInfo()
+        info.cbSize = ctypes.sizeof(info)
+        if u.GetMonitorInfoW(manejador, ctypes.byref(info)):
+            rect, area = info.rcMonitor, info.rcWork
+            dispositivo = info.szDevice.rsplit("\\", 1)[-1]
+            monitores.append(Monitor(manejador, (rect.left, rect.top, rect.right, rect.bottom),
+                                     (area.left, area.top, area.right, area.bottom), dispositivo))
+        return True
+
+    return monitores if u.EnumDisplayMonitors(None, None, agregar, 0) else []
+
+
+def _activar_dpi_por_monitor():
+    """Usa el mismo espacio de píxeles para los monitores y las ventanas."""
+    import ctypes
+
+    if sys.platform == "win32":
+        configurar = getattr(ctypes.windll.user32, "SetThreadDpiAwarenessContext", None)
+        if configurar is not None:
+            configurar.argtypes = [ctypes.c_void_p]
+            configurar.restype = ctypes.c_void_p
+            configurar(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
 
 
 def _consola():
@@ -314,6 +628,7 @@ class Ventana:
     """Una ventana cualquiera del escritorio, a través de Win32."""
 
     _NO_ZORDER = 0x0004 | 0x0010  # NOZORDER | NOACTIVATE: no se le roba el foco
+    _NO_SIZE = 0x0001
 
     def __init__(self, manejador):
         self.manejador = manejador
@@ -330,21 +645,29 @@ class Ventana:
         return (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
 
     def _colocar(self, x, y, ancho=0, alto=0, extra=0):
-        _usuario().SetWindowPos(self.manejador, 0, round(x), round(y), int(ancho), int(alto),
-                                self._NO_ZORDER | extra)
+        return _usuario().SetWindowPos(self.manejador, 0, round(x), round(y), int(ancho),
+                                       int(alto), self._NO_ZORDER | extra)
 
-    def achicar(self, ancho, alto):
+    def achicar(self, ancho, alto, area=None):
         if self.maximizada:  # una ventana maximizada no obedece a SetWindowPos
             _usuario().ShowWindow(self.manejador, SW_RESTORE)
             self.rect = self._rect()
         else:
             self.rect = self.rect_inicial
-        self.ubicar(self.rect[0], self.rect[1], ancho, alto)
+        self.ubicar(self.rect[0], self.rect[1], ancho, alto, area=area)
 
-    def ubicar(self, x, y, ancho, alto):
+    def ubicar(self, x, y, ancho, alto, area=None):
         """Posición y tamaño en una sola llamada."""
+        if area is not None:
+            x, y = _limitar_posicion((x, y), (ancho, alto), area)
         self._colocar(x, y, ancho, alto)
         self.rect = self._rect()
+        if area is not None:
+            # Algunas aplicaciones imponen un tamaño mínimo mayor al solicitado.
+            posicion = _limitar_posicion(self.rect[:2], self.rect[2:], area)
+            if posicion != self.rect[:2]:
+                self._colocar(*posicion, extra=self._NO_SIZE)
+                self.rect = self._rect()
 
     def restaurar(self):
         if self.maximizada:
@@ -353,32 +676,152 @@ class Ventana:
             self._colocar(self.rect_inicial[0], self.rect_inicial[1], *self.rect_inicial[2:])
         self.rect = self._rect()
 
+    def trasladar(self, origen, destino):
+        """Mueve el rectángulo normal y recupera el estado maximizado en destino."""
+        if self.maximizada:
+            _usuario().ShowWindow(self.manejador, SW_RESTORE)
+        try:
+            rect = rect_en_monitor(self._rect(), origen.area_trabajo, destino.area_trabajo)
+            return bool(self._colocar(*rect))
+        finally:
+            if self.maximizada:
+                _usuario().ShowWindow(self.manejador, SW_MAXIMIZE)
+            self.rect = self._rect()
+
+
+def _clase_de_ventana(usuario, manejador):
+    import ctypes
+
+    clase = ctypes.create_unicode_buffer(128)
+    usuario.GetClassNameW(manejador, clase, len(clase))
+    return clase.value
+
 
 def ventana_en_primer_plano():
     """La ventana con el foco ahora, o None si no hay una agarrable."""
     try:
-        import ctypes
-
         u = _usuario()
         manejador = u.GetForegroundWindow()
         if not manejador or manejador == _consola():
             return None
-        clase = ctypes.create_unicode_buffer(128)
-        u.GetClassNameW(manejador, clase, 128)
+        clase = _clase_de_ventana(u, manejador)
     except AttributeError:  # fuera de Windows
         return None
-    if clase.value in CLASES_PROTEGIDAS:
+    if clase in CLASES_PROTEGIDAS:
         return None
     return Ventana(manejador)
 
 
-def _tamanio_pantalla():
-    """Ancho y alto de la pantalla, para no mandar la ventana afuera."""
-    try:
-        u = _usuario()
-        return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
-    except AttributeError:  # fuera de Windows
-        return 1920, 1080
+def _proceso_de_ventana(usuario, manejador):
+    import ctypes
+
+    proceso = ctypes.c_ulong()
+    usuario.GetWindowThreadProcessId(manejador, ctypes.byref(proceso))
+    return proceso.value
+
+
+def _listar_ventanas():
+    import ctypes
+    from ctypes import wintypes
+
+    tipo_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    u = _usuario()
+    u.EnumWindows.argtypes = [tipo_callback, wintypes.LPARAM]
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    estilo_de_ventana = getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)
+    estilo_de_ventana.argtypes = [wintypes.HWND, ctypes.c_int]
+    estilo_de_ventana.restype = ctypes.c_ssize_t
+    atributo_dwm = ctypes.windll.dwmapi.DwmGetWindowAttribute
+    atributo_dwm.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    monitores = {m.manejador: m.dispositivo for m in _monitores()}
+    consola, propio = _consola(), os.getpid()
+    titulo = ctypes.create_unicode_buffer(512)
+    opciones = []
+
+    @tipo_callback
+    def agregar(manejador, _datos):
+        if manejador == consola or not u.IsWindowVisible(manejador):
+            return True
+        proceso = _proceso_de_ventana(u, manejador)
+        if not proceso or proceso == propio or _clase_de_ventana(u, manejador) in CLASES_PROTEGIDAS:
+            return True
+        estilo = estilo_de_ventana(manejador, -20)  # GWL_EXSTYLE
+        if estilo & (0x80 | 0x08000000) and not estilo & 0x40000:  # TOOLWINDOW/NOACTIVATE, APPWINDOW
+            return True
+        ocultada = wintypes.DWORD()
+        atributo_dwm(manejador, 14, ctypes.byref(ocultada), ctypes.sizeof(ocultada))  # DWMWA_CLOAKED
+        if ocultada.value or not u.GetWindowTextW(manejador, titulo, len(titulo)):
+            return True
+        texto = " ".join(titulo.value.split())
+        if texto:
+            monitor = u.MonitorFromWindow(manejador, 2)  # MONITOR_DEFAULTTONEAREST
+            opciones.append(OpcionVentana(manejador, proceso, texto, monitores.get(monitor) or "Pantalla"))
+        return True
+
+    return opciones if u.EnumWindows(agregar, 0) else []
+
+
+def _activar_ventana(opcion):
+    """Solicita el foco. El selector comprueba después si se concedió."""
+    import ctypes
+    from ctypes import wintypes
+
+    u = _usuario()
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.IsIconic.argtypes = [wintypes.HWND]
+    u.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.SetForegroundWindow.argtypes = [wintypes.HWND]
+    manejador = opcion.manejador
+    if not u.IsWindowVisible(manejador) or _proceso_de_ventana(u, manejador) != opcion.proceso:
+        return False
+    if u.IsIconic(manejador):
+        u.ShowWindowAsync(manejador, SW_RESTORE)
+    u.SetForegroundWindow(manejador)
+    return True
+
+
+def _posicionar_selector(manejador_tk, anterior):
+    import ctypes
+    from ctypes import wintypes
+
+    u = _usuario()
+    u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    u.GetAncestor.restype = wintypes.HWND
+    u.SetForegroundWindow.argtypes = [wintypes.HWND]
+    marco = u.GetAncestor(manejador_tk, 2) or manejador_tk  # GA_ROOT
+    origen = u.MonitorFromWindow(anterior or marco, 2)
+    monitor = next((m for m in _monitores() if m.manejador == origen), None)
+    rect = wintypes.RECT()
+    if monitor is not None and u.GetWindowRect(marco, ctypes.byref(rect)):
+        izq, arriba, der, abajo = monitor.area_trabajo
+        x = max(izq, (izq + der - (rect.right - rect.left)) // 2)
+        y = max(arriba, (arriba + abajo - (rect.bottom - rect.top)) // 2)
+        u.SetWindowPos(marco, None, x, y, 0, 0, 0x0015)  # NOSIZE | NOZORDER | NOACTIVATE
+    u.SetForegroundWindow(marco)
+    return marco
+
+
+def _monitor_de_ventana(ventana, monitores):
+    manejador = _usuario().MonitorFromWindow(ventana.manejador, 2)  # MONITOR_DEFAULTTONEAREST
+    return next((monitor for monitor in monitores if monitor.manejador == manejador), None)
+
+
+def _area_trabajo_de_ventana(ventana):
+    monitor = _monitor_de_ventana(ventana, _monitores())
+    return monitor.area_trabajo if monitor is not None else None
+
+
+def trasladar_ventana_en_primer_plano(direccion):
+    ventana = ventana_en_primer_plano()
+    if ventana is None:
+        return False
+    monitores = _monitores()
+    origen = _monitor_de_ventana(ventana, monitores)
+    if origen is None:
+        return False
+    destino = monitor_vecino(origen, monitores, direccion, ventana.rect)
+    return ventana.trasladar(origen, destino) if destino is not None else False
 
 
 def _ruta_modelo():
@@ -391,6 +834,7 @@ def _ruta_modelo():
 
 
 def main():
+    _activar_dpi_por_monitor()
     import cv2
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
@@ -410,13 +854,23 @@ def main():
 
     print("La ventana que se quiere agarrar tiene que estar en primer plano.")
     print("Al cerrar el puño se achica y se mueve; al abrir la mano se restaura.")
-    print("Con el puño cerrado, la otra mano en pinza la agranda o achica. Ctrl+C para salir.")
-    agarre = Agarre(_tamanio_pantalla(), TAMANIO_CHICO, ventana_en_primer_plano)
-    gesto_anterior = None
+    print("Con el puño cerrado, la otra mano en pinza la agranda o achica.")
+    print("Sostén la palma quieta un instante y deslízala para pasar al monitor vecino.")
+    print("Mantén OK medio segundo para abrir el selector. Apunta con el índice y confirma con pulgar arriba.")
+    print("Mantén el gesto de paz con ambas manos a la vez durante un segundo para pausar o reanudar.")
+    print("Ctrl+C para salir.")
+    agarre = Agarre(_area_trabajo_de_ventana, TAMANIO_CHICO, ventana_en_primer_plano)
+    selector = SelectorVentanas(_listar_ventanas, _usuario().GetForegroundWindow,
+                                 _activar_ventana, _posicionar_selector)
+    control = ControlGestos(agarre, trasladar_ventana_en_primer_plano, selector)
+    estado_anterior = None
     try:
         while True:
+            selector.procesar_eventos()
             leido, cuadro = camara.read()
             if not leido:
+                control.actualizar((), time.monotonic())
+                time.sleep(0.03)
                 continue
             cuadro = cv2.flip(cuadro, 1)  # espejado, para que la mano sea un espejo
             alto, ancho = cuadro.shape[:2]
@@ -431,43 +885,28 @@ def main():
             # A píxeles: en coordenadas normalizadas la x viene dividida por
             # el ancho y la y por el alto, así que en un cuadro 4:3 las
             # distancias horizontales quedan encogidas un 25%.
-            manos_vistas = [
-                [(p.x * ancho, p.y * alto) for p in mano]
-                for mano in resultado.hand_landmarks
-            ]
+            manos = []
+            for mano in resultado.hand_landmarks:
+                puntos = [(p.x * ancho, p.y * alto) for p in mano]
+                x_palma, y_palma = centro_palma(puntos)
+                indice = mano[INDICE_PUNTA]
+                manos.append(ManoDetectada(clasificar(puntos), (x_palma / ancho, y_palma / ancho),
+                                           apertura_pinza(puntos), (indice.x, indice.y)))
+            gesto = control.actualizar(manos, time.monotonic())
 
-            if manos_vistas:
-                gestos = [clasificar(puntos) for puntos in manos_vistas]
-                # la mano que arrastra es la del puño; si ninguna lo es, la primera
-                i_puno = next((i for i, g in enumerate(gestos) if g == "puno"), 0)
-                gesto = gestos[i_puno]
-                x_palma, y_palma = centro_palma(manos_vistas[i_puno])
-                # en anchos de cámara: los dos ejes en la misma unidad
-                mano_normalizada = (x_palma / ancho, y_palma / ancho)
-                # la otra mano hace de pinza para el zoom
-                otras = [
-                    apertura_pinza(puntos)
-                    for i, puntos in enumerate(manos_vistas)
-                    if i != i_puno
-                ]
-                pinza = otras[0] if gesto == "puno" and otras else None
-            else:
-                gesto = None
-                mano_normalizada = None
-                pinza = None
-
-            agarre.actualizar(gesto, mano_normalizada, pinza)
-
-            estado = (gesto, agarre.agarrando)
-            if estado != gesto_anterior:
-                print(f"gesto: {gesto or '-'} | ventana: {'agarrada' if agarre.agarrando else 'suelta'}")
-                gesto_anterior = estado
+            estado = (control.activo, gesto, agarre.agarrando)
+            if estado != estado_anterior:
+                modo = "activo" if control.activo else "pausado"
+                ventana = "agarrada" if agarre.agarrando else "suelta"
+                print(f"control: {modo} | gesto: {gesto or '-'} | ventana: {ventana}")
+                estado_anterior = estado
     except KeyboardInterrupt:
         pass
     finally:
         agarre.soltar()
         camara.release()
         detector.close()
+        selector.destruir()
 
 
 if __name__ == "__main__":
